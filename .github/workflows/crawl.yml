@@ -1,7 +1,7 @@
 name: crawl-legend-ranked   # crawl, then analyze
 on:
-  schedule:
-    - cron: '5 * * * *'              # once an hour: ~30 min crawl + a few min analyze/publish, then the rest of the hour is break
+  # No cron here: the Discord bot starts this workflow every 30 min (:00 and :30 UTC) with minutes=20, skips a slot while a run is
+  # still going, and so leaves a pause between runs. A cron of its own would queue extra back-to-back runs behind the bot's.
   workflow_dispatch:
     inputs:
       minutes:
