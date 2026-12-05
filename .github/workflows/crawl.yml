@@ -1,7 +1,10 @@
 name: crawl-legend-ranked   # crawl, then analyze
 on:
-  # No cron here: the Discord bot starts this workflow every 30 min (:00 and :30 UTC) with minutes=20, skips a slot while a run is
-  # still going, and so leaves a pause between runs. A cron of its own would queue extra back-to-back runs behind the bot's.
+  # The Discord bot starts a 30 min crawl at :00 every hour (dispatch, minutes=30). This cron is the fallback for when the bot is offline:
+  # at :07 the `guard` job checks whether a run already started in the last 45 min and, if so, skips, so the two never run back-to-back.
+  # Result: 30 min crawl, ~4 min analyze/publish, then ~25 min of rest before the next hour.
+  schedule:
+    - cron: '7 * * * *'
   workflow_dispatch:
     inputs:
       minutes:
@@ -16,15 +19,40 @@ on:
       armies:
         description: 'Read each player''s current army from their battle log (1 = yes, 0 = skip, saves one call per player)'
         default: '1'
-concurrency:
-  group: crawl-legend-ranked        # one run at a time: the data branch is a single state
-  cancel-in-progress: false
 permissions:
   contents: write
+  actions: read                     # the guard job lists recent runs
 jobs:
+  guard:
+    # Scheduled (fallback) runs only crawl when no other run started in the last 45 min, e.g. the one the bot dispatched at :00.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          skip=false
+          if [ "$EVENT" = "schedule" ]; then
+            now=$(date +%s)
+            times=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/crawl.yml/runs?per_page=10" \
+              --jq ".workflow_runs[] | select(.id != ${GITHUB_RUN_ID}) | select(.conclusion != \"cancelled\" and .conclusion != \"skipped\") | .created_at" 2>/dev/null || true)
+            for t in $times; do
+              if [ $(( now - $(date -d "$t" +%s) )) -lt 2700 ]; then skip=true; echo "Another run started at $t - skipping this scheduled run."; fi
+            done
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
   crawl:
+    needs: guard
+    if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 55
+    concurrency:
+      group: crawl-legend-ranked    # one crawl at a time: the data branch is a single state
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
