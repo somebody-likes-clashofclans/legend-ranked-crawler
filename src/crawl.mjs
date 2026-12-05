@@ -318,6 +318,36 @@ const progress = () => console.log(
   `[${Math.round((Date.now() - started) / 1000)}s] calls ${apiStats.calls} | logs ${c.log + c.logFinal + c.logRefresh} profiles ${c.profile} clans ${c.clan} | ` +
   `queued: logs ${qNew.size + qFinal.size} prof ${qProf.size} clans ${qClan0.size + qClan1.size} | players ${Object.keys(S.players).length} groups ${Object.keys(S.groups).length} fail ${c.fail}`);
 
+// ---------- live progress (read by the GitHub Pages dashboard) ----------
+// With PROGRESS_FILE set, a small JSON snapshot is rewritten every 30 s; the workflow publishes it to the `crawl-progress` branch every minute.
+const PROGRESS_FILE = env.PROGRESS_FILE || '';
+const callSamples = [[Date.now(), 0]];
+function writeProgress(state = 'crawling') {
+  if (!PROGRESS_FILE) return;
+  try {
+    const now = Date.now();
+    callSamples.push([now, apiStats.calls]);
+    while (callSamples.length > 3 && now - callSamples[0][0] > 90_000) callSamples.shift();
+    const [t0, k0] = callSamples[0];
+    const season = cur(), byLeague = {};
+    let withLogs = 0;
+    for (const p of Object.values(S.players)) { byLeague[p.l || 'unknown'] = (byLeague[p.l || 'unknown'] || 0) + 1; if (p.lt?.[season]) withLogs++; }
+    const wk = Object.values(S.groups).filter(g => g.s === season);
+    writeJson(PROGRESS_FILE, {
+      schema: 1, state, runId: env.GITHUB_RUN_ID || null, trigger: env.GITHUB_EVENT_NAME || 'local',
+      startedAt: new Date(started).toISOString(), updatedAt: new Date(now).toISOString(),
+      budgetMin: MAX_MINUTES, elapsedSec: Math.round((now - started) / 1000), season,
+      calls: apiStats.calls, callsPerSec: now > t0 ? +((apiStats.calls - k0) / ((now - t0) / 1000)).toFixed(1) : 0,
+      errors: Object.values(apiStats.errors).reduce((n, x) => n + x, 0),
+      counts: { logs: c.log + c.logFinal + c.logRefresh, profiles: c.profile, clans: c.clan, fail: c.fail, newPlayers: c.newPlayers, newGroups: c.newGroups, newClans: c.newClans, armyFound: c.armyFound, armyNone: c.armyNone },
+      totals: { players: Object.keys(S.players).length, clans: Object.keys(S.clans).length, groups: Object.keys(S.groups).length,
+                weekGroups: wk.length, weekPlayersInGroups: wk.reduce((n, g) => n + g.m.length, 0), playersWithLogsThisWeek: withLogs },
+      playersByLeague: byLeague,
+      remaining: { newLogs: qNew.size, finalLogs: qFinal.size, profiles: qProf.size, clans: qClan0.size + qClan1.size },
+    });
+  } catch (e) { console.warn('progress file not written:', e.message); }
+}
+
 function runSummary() {
   const byLeague = {};
   for (const p of Object.values(S.players)) byLeague[p.l || 'unknown'] = (byLeague[p.l || 'unknown'] || 0) + 1;
@@ -340,7 +370,8 @@ buildQueues();
 console.log(`season ${cur()} | targets ${[...TARGETS]} | ${Object.keys(S.players).length} known players, ${Object.keys(S.clans).length} clans, ${Object.keys(S.groups).length} groups | ` +
   `queued: logs ${qNew.size + qFinal.size}, profiles ${qProf.size}, clans ${qClan0.size + qClan1.size} | budget ${MAX_MINUTES} min @ ${env.MAX_RPS ?? 20} rps`);
 
-const ticker = setInterval(progress, 30_000);
+writeProgress('crawling');
+const ticker = setInterval(() => { progress(); writeProgress('crawling'); }, 30_000);
 const saver = setInterval(() => { try { S.save(); } catch (e) { console.warn('autosave failed', e.message); } }, SAVE_EVERY_MIN * 60_000);
 await Promise.all(Array.from({ length: CONCURRENCY }, worker));
 clearInterval(ticker); clearInterval(saver);
@@ -352,6 +383,7 @@ S.save();
 progress();
 const summary = runSummary();
 writeJson(paths.lastRun, summary, true);
+writeProgress(fatal ? 'failed' : 'analyzing');
 console.log(JSON.stringify(summary, null, 2));
 if (env.GITHUB_STEP_SUMMARY) {
   const fs = await import('node:fs');

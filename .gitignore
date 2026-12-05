@@ -3,3 +3,4 @@ data/
 data-out/
 legend1-roster.json
 .env
+progress.json
