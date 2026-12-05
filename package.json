@@ -1,0 +1,19 @@
+{
+  "name": "legend-ranked-crawler",
+  "version": "1.0.0",
+  "description": "Crawls Legend League II / III ranked groups from the Clash of Clans API and stores every player's weekly ranked stats and battle logs.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "crawl": "node src/crawl.mjs",
+    "export": "node src/export.mjs",
+    "seed": "node src/seed.mjs",
+    "stats": "node src/status.mjs",
+    "analyze": "node src/analyze.mjs",
+    "sync-site": "node scripts/sync-site-sources.mjs",
+    "loop": "node scripts/run-loop.mjs"
+  }
+}

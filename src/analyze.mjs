@@ -1,0 +1,338 @@
+// npm run analyze -- [--season latest|recent|all|<seasonId>] [--src vendor]
+// Turns weeks/<season>/groups/*.json.gz into the same kind of stats coc-leaderboard's analyze-ranked.js produces:
+//   data/stats/<season>/
+//     report.md                 readable summary: star split, town hall mix, top offense / defense, armies, heroes, strategies ...
+//     meta.json, summary.json   definitions + the G totals of every scope
+//     scopes/<scope>.json       G totals, leagues, town hall mix, top-10 lists          (scope = all | L2 | L3 | th<N>)
+//     armies/<scope>.json       army groups (+ variants), heroes + equipment, openers, strategies (+ top performers), Dragon Duke,
+//                               siege, troop / spell / pet / equipment usage
+//     players/<xx>.json.gz      one file per last two characters of the tag: full record + ranks (all / town hall / league)
+//   data/stats/current.json     pointer to the newest analysed season
+// Armies are decoded with the website's own armyids.js / army.js / stats.js (vendor/, refreshed by `npm run sync-site`).
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import crypto from 'node:crypto';
+import { env, DATA_DIR, paths, readGz, writeJson, writeGz, iso, SEASON_SECONDS } from './lib.mjs';
+
+const args = process.argv.slice(2);
+const opt = (n, d) => { const i = args.indexOf('--' + n); return i >= 0 ? args[i + 1] : d; };
+const want = opt('season', 'latest');
+const SRC = opt('src', env.SITE_DIR || 'vendor');
+
+const SCHEMA = 1;
+const MIN_ATK = 10, MIN_DEF = 10, TOP_N = 10, MIN_TH = 7, MAX_TH = 99;
+const MAX_GROUPS = 100, MAX_BEST_GROUPS = 40, MAX_VARIANTS = 10, STRAT_SHOW = 12, STRAT_ROWS = 10, MIN_STRAT_ATK = 10;
+const LEAGUE_ID = { L1: 3, L2: 2, L3: 1 };           // for ordering: higher league first
+const LEAGUE_NAME = { L1: 'Legend League I', L2: 'Legend League II', L3: 'Legend League III' };
+
+// ---------- helpers ----------
+const sha1 = b => crypto.createHash('sha1').update(b).digest('hex');
+const cleanName = (s, fb) => String(s ?? '').replace(/[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}]/gu, '').replace(/\s+/g, ' ').trim() || fb;
+function wilson(k, n) { // lower bound of the 95% Wilson interval: a 3-star rate that accounts for sample size
+  if (!n) return 0;
+  const z = 1.96, p = k / n;
+  return (p + z * z / (2 * n) - z * Math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)) / (1 + z * z / n);
+}
+const r2 = v => Math.round(v * 100) / 100, r6 = v => Math.round(v * 1e6) / 1e6;
+const pct = (a, b) => (b ? +(100 * a / b).toFixed(1) : 0);
+
+// ---------- the website's own army decoder ----------
+function loadSite(dir) {
+  const names = ['armyids.js', 'army.js', 'stats.js'];
+  const files = names.map(n => path.join(dir, n));
+  const miss = files.filter(f => !fs.existsSync(f));
+  if (miss.length) throw new Error(`army decoder files missing: ${miss.join(', ')} (expected in ${dir}; run "npm run sync-site" or set SITE_DIR)`);
+  const stub = () => new Proxy(function () {}, { get: (t, k) => (k === Symbol.toPrimitive ? () => 0 : stub()), apply: () => stub(), construct: () => stub(), set: () => true });
+  const ctx = vm.createContext({ console, document: stub(), window: stub(), navigator: stub(), location: stub(), localStorage: stub(), sessionStorage: stub(), innerWidth: 1000, setTimeout, clearTimeout, URL });
+  for (const f of files) vm.runInContext(fs.readFileSync(f, 'utf8'), ctx, { filename: f, timeout: 10000 });
+  vm.runInContext("(function () { const eq = ARMY_IDS && ARMY_IDS.equip; if (eq && !eq[61]) eq[61] = ['Portal Pendant', 'equipment/portal_pendant.webp']; })();", ctx);
+  const api = vm.runInContext('({ canonCode, infoOf, tallyArmyStats, noteStratPlayer, ARMY_IDS, topCode, OPENER_PARTS, partIcon })', ctx);
+  return { ...api, hash: sha1(Buffer.concat(files.map(f => fs.readFileSync(f)))) };
+}
+const ckRel = p => String(p || '').replace(/^https?:\/\/assets\.clashk\.ing\//, '').replace(/^\/+/, '');
+function openerIconPaths(SITE, raw, code) {
+  let inf = null; try { inf = code ? SITE.infoOf(code) : null; } catch { inf = null; }
+  const petOf = hero => inf?.heroes.find(h => h.name === hero)?.pet || null;
+  const out = [];
+  for (const [cat, name0] of SITE.OPENER_PARTS[raw] || []) {
+    let name = name0;
+    if (name0 === '@duke') name = petOf('Dragon Duke'); else if (name0 === '@queen') name = petOf('Archer Queen'); else if (name0 === '@rc') name = petOf('Royal Champion');
+    else if (name0 === '@revenge') name = inf?.heroes.find(h => h.name === 'Dragon Duke')?.equip.find(g => /revenge/i.test(g)) || null;
+    if (!name) continue;
+    let icon = ''; try { icon = SITE.partIcon(cat, name); } catch {}
+    if (icon) out.push(ckRel(icon));
+  }
+  return out;
+}
+
+// ---------- accumulators ----------
+const mkG = () => ({ tracked: 0, players: 0, active: 0, attGame: 0, defGame: 0, att: 0, st: 0, s3: 0, pct: 0, def: 0, dst: 0, dpct: 0, ot: 0, dt: 0, complete: 0, astars: [0, 0, 0, 0], dstars: [0, 0, 0, 0] });
+const mkScope = () => ({
+  G: mkG(), withCode: 0, noCode: 0, groups: new Map(), siege: new Map(), noSiege: { n: 0, p: 0, st: 0, s3: 0, pct: 0 }, leagues: new Map(), thMix: new Map(),
+  hero: new Map(), opener: new Map(), strat: new Map(),                 // filled by the site's tallyArmyStats / noteStratPlayer
+  duke: [0, 1].map(() => ({ n: 0, p: 0, st: 0, s3: 0, pct: 0 })),
+  comp: { troop: new Map(), spell: new Map(), pet: new Map(), equip: new Map() },
+});
+const cnt = (m, k, w, st, s3, pc) => { let c = m.get(k); if (!c) m.set(k, (c = { n: 0, p: 0, st: 0, s3: 0, pct: 0 })); c.n += w; c.p++; c.st += st; c.s3 += s3; c.pct += pc; };
+
+// ---------- ranking (same metrics as coc-leaderboard, minus "fastest": the league-group log has no durations) ----------
+// has = player has the data at all, qual = enough games to be ranked officially, cmp = better first. Unqualified players still get a
+// position (where they would land) flagged q = 0.
+const METRICS = {
+  global:  { has: r => r.hasLg, qual: r => r.hasLg, cmp: (a, b) => b.lid - a.lid || b.tr - a.tr },
+  league:  { has: r => r.hasLg, qual: r => r.hasLg, cmp: (a, b) => b.tr - a.tr, sub: r => r.lid },
+  attack:  { has: r => r.la > 0, qual: r => r.na >= MIN_ATK && r.la > 0, cmp: (a, b) => b.w3 - a.w3 || b.na - a.na },
+  stars:   { has: r => r.la > 0, qual: r => r.na >= MIN_ATK && r.la > 0, cmp: (a, b) => b.st / b.la - a.st / a.la || b.na - a.na },
+  most3:   { has: r => r.la > 0, qual: r => r.la > 0, cmp: (a, b) => b.s3 - a.s3 || b.na - a.na },
+  defense: { has: r => r.ld > 0, qual: r => r.nd >= MIN_DEF && r.ld > 0, cmp: (a, b) => a.dst / a.ld - b.dst / b.ld || b.nd - a.nd },
+  zero:    { has: r => r.ld > 0, qual: r => r.ld > 0, cmp: (a, b) => b.dz - a.dz || b.nd - a.nd },
+  offtr:   { has: r => r.la > 0, qual: r => r.la > 0, cmp: (a, b) => b.ot - a.ot || b.na - a.na },
+  deftr:   { has: r => r.ld > 0, qual: r => r.ld > 0, cmp: (a, b) => b.dt - a.dt || b.nd - a.nd },
+};
+const tieCmp = (a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0);
+function rankPools(rows, groupFn) {
+  const pools = new Map();
+  for (const r of rows) { const g = groupFn(r); if (g == null) continue; (pools.get(g) || pools.set(g, []).get(g)).push(r); }
+  const ranks = new Map(), lists = new Map();
+  for (const [g, pool] of pools) {
+    const L = {};
+    for (const [name, M] of Object.entries(METRICS)) {
+      const subs = new Map();
+      for (const r of pool) { if (!M.has(r)) continue; const k = M.sub ? M.sub(r) : 0; (subs.get(k) || subs.set(k, []).get(k)).push(r); }
+      for (const [, members] of subs) {
+        const qual = members.filter(M.qual).sort((a, b) => M.cmp(a, b) || tieCmp(a, b));
+        const pos = new Map(); qual.forEach((r, i) => pos.set(r.tag, i));
+        for (const r of members) {
+          let rank, q = 1;
+          if (pos.has(r.tag)) rank = pos.get(r.tag) + 1;
+          else { q = 0; let lo = 0, hi = qual.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (M.cmp(qual[mid], r) < 0) lo = mid + 1; else hi = mid; } rank = lo + 1; }
+          const o = ranks.get(r.tag) || ranks.set(r.tag, {}).get(r.tag);
+          o[name] = [rank, qual.length, q];
+        }
+        if (!M.sub) L[name] = qual;
+      }
+    }
+    lists.set(g, L);
+  }
+  return { ranks, lists };
+}
+const topRow = r => ({ tag: r.tag, name: r.name, th: r.th, lg: r.l, clan: r.cn, na: r.na, nd: r.nd, la: r.la, ld: r.ld, st: r.st, s3: r.s3, pct: r.pct, dz: r.dz, d3: r.d3, dst: r.dst, tr: r.tr, ot: r.ot, dt: r.dt, army: r.strategy || null });
+const tops = L => Object.fromEntries([['attack', 'attack'], ['stars', 'stars'], ['most3', 'most3'], ['defense', 'defense'], ['zero', 'zero'], ['offtr', 'offtr'], ['deftr', 'deftr'], ['trophies', 'global']]
+  .map(([k, m]) => [k, (L[m] || []).slice(0, TOP_N).map(topRow)]));
+
+// ---------- one season ----------
+function processSeason(season, SITE) {
+  const dir = path.join(paths.weeksDir, String(season), 'groups');
+  if (!fs.existsSync(dir)) { console.log(`[analyze] ${season}: no data`); return null; }
+  const out = path.join(DATA_DIR, 'stats', String(season));
+  fs.rmSync(out, { recursive: true, force: true });
+
+  const SC = { all: mkScope(), L2: mkScope(), L3: mkScope() };
+  const getTh = n => SC['th' + n] || (SC['th' + n] = mkScope());
+  const rows = [], extra = new Map(), seen = new Set();
+  const infoCache = new Map();
+  const infoOf = code => { let h = infoCache.get(code); if (!h) { const cd = SITE.canonCode(code); h = { cd, inf: SITE.infoOf(cd) }; infoCache.set(code, h); } return h; };
+  const idName = (cat, id) => (SITE.ARMY_IDS[cat][id] || [`#${id}`])[0];
+  const groupLabel = key => (!key ? 'No troops' : key.startsWith('family:') ? key.slice(7).replace(/\b\w/g, c => c.toUpperCase()) : key.split(',').map(id => idName('troop', id)).join(' + '));
+  let nGroups = 0;
+
+  for (const file of fs.readdirSync(dir).filter(f => f.endsWith('.json.gz'))) {
+    const g = readGz(path.join(dir, file)); if (!g) continue; nGroups++;
+    for (const [tag, rec] of Object.entries(g.p)) {
+      if (seen.has(tag)) continue; seen.add(tag);
+      const l = rec.l || g.league || null;
+      const th = rec.th || 0;
+      const targets = [SC.all]; if (l && SC[l]) targets.push(SC[l]); if (th >= MIN_TH) targets.push(getTh(th));
+      const o = rec.o || [0, 0, 0, 0, 0, 0, 0], d = rec.d || [0, 0, 0, 0, 0, 0, 0];
+      const row = {
+        tag, name: cleanName(rec.n, tag), th, l, lid: LEAGUE_ID[l] || 0, ln: LEAGUE_NAME[l] || null, cn: rec.cn || null, clan: rec.c || null, hasLg: !!l, tr: rec.tr || 0, rank: rec.r || 0,
+        na: (rec.aw || 0) + (rec.al || 0), nd: (rec.dw || 0) + (rec.dl || 0),
+        la: o[0], ld: d[0], s3: o[1], st: 3 * o[1] + 2 * o[2] + o[3], pct: o[5], ot: o[6],
+        dst: 3 * d[1] + 2 * d[2] + d[3], d3: d[1], dz: d[4], dpct: d[5], dt: d[6], ah: [o[4], o[3], o[2], o[1]], dh: [d[4], d[3], d[2], d[1]], ok: rec.ok ? 1 : 0, logged: !!rec.o,
+      };
+      row.w3 = wilson(row.s3, row.la);
+      for (const t of targets) {
+        const G = t.G; G.tracked++; G.attGame += row.na; G.defGame += row.nd;
+        const tm = t.thMix.get(th) || t.thMix.set(th, { th, n: 0, la: 0, st: 0, s3: 0, pct: 0, ot: 0, ld: 0, dst: 0, dt: 0 }).get(th);
+        tm.n++;
+        if (row.logged) {
+          G.att += row.la; G.st += row.st; G.s3 += row.s3; G.pct += row.pct; G.ot += row.ot; for (let i = 0; i < 4; i++) G.astars[i] += row.ah[i];
+          G.def += row.ld; G.dst += row.dst; G.dpct += row.dpct; G.dt += row.dt; for (let i = 0; i < 4; i++) G.dstars[i] += row.dh[i];
+          G.complete += row.ok; if (row.la || row.ld) G.players++; if (row.na >= MIN_ATK) G.active++;
+          tm.la += row.la; tm.st += row.st; tm.s3 += row.s3; tm.pct += row.pct; tm.ot += row.ot; tm.ld += row.ld; tm.dst += row.dst; tm.dt += row.dt;
+        }
+        if (l) { const e = t.leagues.get(l) || t.leagues.set(l, { league: l, name: LEAGUE_NAME[l], lid: LEAGUE_ID[l], n: 0 }).get(l); e.n++; }
+      }
+
+      // ----- army: each player has ONE current army; their whole-week offense is attributed to it -----
+      const e = { armies: [] };
+      if (rec.a && row.la) {
+        let dec = null; try { dec = infoOf(rec.a); } catch { dec = null; }
+        if (!dec) { for (const t of targets) t.noCode++; extra.set(tag, e); rows.push(row); continue; }
+        const { cd, inf } = dec;
+        row.army = cd; row.strategy = inf.cls.strategy; row.opener = inf.cls.openerRaw; row.armyGroup = groupLabel(inf.group);
+        const w = row.la, st = row.st, s3 = row.s3, pc = row.pct;
+        for (const t of targets) {
+          t.withCode++;
+          const x = t.duke[inf.duke ? 1 : 0]; x.n += w; x.p++; x.st += st; x.s3 += s3; x.pct += pc;
+          SITE.tallyArmyStats(t, inf, cd, w, st, s3); SITE.noteStratPlayer(t, inf, tag, row.name, 0, w, st, s3, row.ot);
+          if (inf.siege.length) for (const id of inf.siege) cnt(t.siege, id, w, st, s3, pc);
+          else { const n = t.noSiege; n.n += w; n.p++; n.st += st; n.s3 += s3; n.pct += pc; }
+          const parts = inf.key.split('|').map(x => (x ? x.split(',').map(Number) : []));
+          for (const id of parts[0]) cnt(t.comp.troop, id, w, st, s3, pc);
+          for (const id of parts[1]) cnt(t.comp.spell, id, w, st, s3, pc);
+          for (const nme of inf.pets) cnt(t.comp.pet, nme, w, st, s3, pc);
+          for (const nme of inf.eq) cnt(t.comp.equip, nme, w, st, s3, pc);
+          const k = inf.group;
+          let ag = t.groups.get(k); if (!ag) t.groups.set(k, (ag = { key: k, players: 0, uses: 0, st: 0, s3: 0, pc: 0, vars: new Map() }));
+          ag.players++; ag.uses += w; ag.st += st; ag.s3 += s3; ag.pc += pc;
+          let v = ag.vars.get(cd); if (!v) ag.vars.set(cd, (v = { code: cd, players: 0, uses: 0, st: 0, s3: 0, pc: 0 }));
+          v.players++; v.uses += w; v.st += st; v.s3 += s3; v.pc += pc;
+        }
+      } else for (const t of targets) t.noCode++;
+      extra.set(tag, e);
+      rows.push(row);
+    }
+  }
+  if (!rows.length) { console.log(`[analyze] ${season}: no players`); return null; }
+
+  // ----- ranks (everyone / per town hall / per league) -----
+  const allPool = rankPools(rows, () => 'all');
+  const thPool = rankPools(rows, r => (r.th >= MIN_TH ? r.th : null));
+  const lgPool = rankPools(rows, r => r.l || null);
+  const poolFor = k => (k === 'all' ? allPool.lists.get('all') : /^L\d$/.test(k) ? lgPool.lists.get(k) : thPool.lists.get(+k.slice(2)));
+
+  const generatedAt = new Date().toISOString();
+  const week = { season, start: season, end: season + SEASON_SECONDS, startIso: iso(season) };
+  const pack = x => ({ n: x.n, players: x.p, st: x.st, s3: x.s3, pct: x.pct });
+  const list = (m, labeler, key) => [...m].map(([id, x]) => ({ [key]: id, label: labeler(id), ...pack(x) })).sort((a, b) => b.n - a.n);
+  const summary = {};
+  for (const [k, t] of Object.entries(SC)) {
+    if (!t.G.tracked) continue;
+    const G = t.G;
+    summary[k] = { ...G, rates: { avgStars: r2(G.st / (G.att || 1)), avg3: pct(G.s3, G.att), avgDestruction: r2(G.pct / (G.att || 1)), defAvgStars: r2(G.dst / (G.def || 1)), def3: pct(G.dstars[3], G.def), def0: pct(G.dstars[0], G.def) } };
+    const L = poolFor(k);
+    writeJson(path.join(out, 'scopes', `${k}.json`), {
+      schema: SCHEMA, scope: k, week, generatedAt, G: summary[k], leagues: [...t.leagues.values()].sort((a, b) => b.lid - a.lid),
+      thMix: [...t.thMix.values()].sort((a, b) => b.th - a.th).map(x => ({ ...x, share: pct(x.n, G.tracked) })), tops: L ? tops(L) : tops({}),
+    });
+
+    // armies: most used by players + best 3-star rate, so "best armies" lists have material too
+    const minP = Math.max(2, Math.min(5, Math.round(t.withCode / 100)));
+    const all = [...t.groups.values()];
+    const byUse = [...all].sort((a, b) => b.players - a.players || b.uses - a.uses).slice(0, MAX_GROUPS);
+    const byRate = all.filter(g => g.players >= minP && g.uses >= 10).sort((a, b) => wilson(b.s3, b.uses) - wilson(a.s3, a.uses) || b.uses - a.uses).slice(0, MAX_BEST_GROUPS);
+    const grp = g => {
+      const vs = [...g.vars.values()].sort((a, b) => b.players - a.players || b.uses - a.uses);
+      return { key: g.key, label: groupLabel(g.key), ids: g.key && !g.key.startsWith('family:') ? g.key.split(',').map(Number) : [], icons: g.key && !g.key.startsWith('family:') ? g.key.split(',').map(id => (SITE.ARMY_IDS.troop[id] || [])[1] || null) : [],
+        players: g.players, uses: g.uses, st: g.st, s3: g.s3, pct: g.pc, code: vs[0].code, variations: vs.length,
+        variants: vs.slice(0, MAX_VARIANTS).map(v => ({ code: v.code, players: v.players, uses: v.uses, st: v.st, s3: v.s3, pct: v.pc })) };
+    };
+    const topFor = e => [...e.players.values()].filter(p => p.n >= MIN_STRAT_ATK).sort((a, b) => wilson(b.s3, b.n) - wilson(a.s3, a.n) || b.st / b.n - a.st / a.n || b.n - a.n)
+      .slice(0, STRAT_ROWS).map(p => ({ tag: p.tag, name: p.name, n: p.n, st: p.st, s3: p.s3, trophies: p.t }));
+    const named = m => [...m].map(([name, e]) => { const code = SITE.topCode(e.codes); return { name, n: e.n, st: e.st, s3: e.s3, code, icons: openerIconPaths(SITE, name, code) }; }).sort((a, b) => b.n - a.n);
+    writeJson(path.join(out, 'armies', `${k}.json`), {
+      schema: SCHEMA, scope: k, week, generatedAt, withCode: t.withCode, noCode: t.noCode, groupsTotal: all.length, minPlayersForRate: minP,
+      note: 'Every player has ONE army (the share code of their newest ranked attack). n/uses = that player\'s attacks this week, stars/3-stars = their whole-week offense, attributed to that army.',
+      groups: [...new Set([...byUse, ...byRate])].map(grp),
+      heroes: [...t.hero].map(([name, e]) => ({ name, n: e.n, st: e.st, s3: e.s3, equip: [...(e.eq || [])].map(([q, x]) => ({ name: q, n: x.n, st: x.st, s3: x.s3 })).sort((a, b) => b.n - a.n) })).sort((a, b) => b.n - a.n),
+      openers: named(t.opener),
+      strategies: [...t.strat].map(([name, e]) => ({ name, n: e.n, st: e.st, s3: e.s3, players: e.players ? e.players.size : 0, code: SITE.topCode(e.codes), top: e.players ? topFor(e) : [] })).sort((a, b) => b.n - a.n).slice(0, STRAT_SHOW),
+      duke: { without: t.duke[0], with: t.duke[1] },
+      siege: list(t.siege, id => idName('siege', id), 'id'), noSiege: pack(t.noSiege),
+      comp: { troop: list(t.comp.troop, id => idName('troop', id), 'id'), spell: list(t.comp.spell, id => idName('spell', id), 'id'), pet: list(t.comp.pet, x => x, 'name'), equip: list(t.comp.equip, x => x, 'name') },
+    });
+  }
+  writeJson(path.join(out, 'summary.json'), { schema: SCHEMA, week, generatedAt, scopes: summary });
+
+  // ----- player files: one per last two characters of the tag -----
+  const shards = new Map();
+  for (const r of rows) {
+    const rk = {}; const a = allPool.ranks.get(r.tag); if (a) rk.all = a; const t = thPool.ranks.get(r.tag); if (t) rk.th = t; const lg = lgPool.ranks.get(r.tag); if (lg) rk.league = lg;
+    const { w3, ah, dh, ...rec } = r;
+    const sk = r.tag.slice(1).slice(-2).padStart(2, '_');
+    (shards.get(sk) || shards.set(sk, {}).get(sk))[r.tag] = { ...rec, attackStars: ah, defenseStars: dh, rank: rk };
+  }
+  for (const [sk, s] of shards) writeGz(path.join(out, 'players', `${sk}.json.gz`), s);
+
+  writeJson(path.join(out, 'meta.json'), {
+    schema: SCHEMA, week, generatedAt, groups: nGroups, players: rows.length, playerShards: shards.size, thresholds: { minAttacks: MIN_ATK, minDefenses: MIN_DEF }, siteDecoderHash: SITE.hash,
+    scopes: Object.keys(SC),
+    definitions: {
+      o: 'offense: attacks, 3-star, 2-star, 1-star, 0-star, sum destruction %, sum trophies won attacking',
+      d: 'defense: defenses, 3-star conceded, 2-star, 1-star, 0-star (attacker got nothing), sum destruction % conceded, sum trophies won defending',
+      stars: 'astars / dstars / attackStars / defenseStars are indexed by stars: [0-star, 1-star, 2-star, 3-star]',
+      ranks: 'rank = [position, qualifiedTotal, qualified(1|0)]. Unqualified players (fewer than the minimum attacks/defenses) get the position they would hold among the qualified ones, flagged 0.',
+      metrics: 'attack = 3-star rate (Wilson lower bound), stars = avg stars/attack, most3 = 3-star count, defense = lowest avg stars conceded, zero = most 0-star defenses, offtr = offense trophies, deftr = defense trophies, global/league = league then trophies',
+      army: 'one army per player (newest ranked attack); their whole-week offense is attributed to it',
+      trophies: 'league trophies = offense trophies + defense trophies (defense log entries carry the trophies the defender earned)',
+    },
+  });
+  fs.writeFileSync(path.join(out, 'report.md'), report(season, SC, summary, rows, SITE, idName, generatedAt, poolFor));
+  console.log(`[analyze] ${season}: ${rows.length} players, ${nGroups} groups -> ${out}`);
+  return { season, generatedAt, players: rows.length };
+}
+
+// ---------- readable report ----------
+function report(season, SC, summary, rows, SITE, idName, generatedAt, poolFor) {
+  const groupLabel = key => (!key ? 'No troops' : key.startsWith('family:') ? key.slice(7).replace(/\b\w/g, c => c.toUpperCase()) : key.split(',').map(id => idName('troop', id)).join(' + '));
+  const md = [];
+  const table = (head, body) => md.push(`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`, ...body.map(r => `| ${r.join(' | ')} |`), '');
+  md.push(`# Legend ranked week ${iso(season).slice(0, 10)}`, '', `Generated ${generatedAt}. ${rows.length.toLocaleString()} players. Season id \`${season}\`.`, '');
+
+  md.push('## Attack and defense results', '');
+  table(['Scope', 'Players', 'Attacks', 'Avg ★', '3★', '2★', '1★', '0★', 'Avg destr.', 'Avg offense trophies/player'],
+    ['all', 'L2', 'L3'].filter(k => summary[k]).map(k => { const G = summary[k], a = G.astars; return [k, G.tracked, G.att, r2(G.st / (G.att || 1)), pct(a[3], G.att) + '%', pct(a[2], G.att) + '%', pct(a[1], G.att) + '%', pct(a[0], G.att) + '%', r2(G.pct / (G.att || 1)) + '%', r2(G.ot / (G.players || 1))]; }));
+  table(['Scope', 'Defenses', 'Avg ★ conceded', '3★ conceded', '2★', '1★', '0★ (held)', 'Avg destr. conceded', 'Avg defense trophies/player'],
+    ['all', 'L2', 'L3'].filter(k => summary[k]).map(k => { const G = summary[k], a = G.dstars; return [k, G.def, r2(G.dst / (G.def || 1)), pct(a[3], G.def) + '%', pct(a[2], G.def) + '%', pct(a[1], G.def) + '%', pct(a[0], G.def) + '%', r2(G.dpct / (G.def || 1)) + '%', r2(G.dt / (G.players || 1))]; }));
+
+  md.push('## Town hall composition', '');
+  const ths = [...new Set(rows.map(r => r.th))].sort((a, b) => b - a);
+  table(['Town hall', 'All', 'Share', 'L2', 'L3', 'Avg ★', '3★ rate', 'Avg offense trophies', 'Avg stars conceded'],
+    ths.map(th => {
+      const g = k => SC[k]?.thMix.get(th); const a = g('all');
+      return [th || '?', a.n, pct(a.n, summary.all.tracked) + '%', g('L2')?.n || 0, g('L3')?.n || 0, r2(a.st / (a.la || 1)), pct(a.s3, a.la) + '%', r2(a.ot / (a.n || 1)), r2(a.dst / (a.ld || 1))];
+    }));
+
+  const L = poolFor('all'); const T = tops(L || {});
+  const who = r => `${r.name} (${r.tag}, TH${r.th || '?'}, ${r.lg || '?'})`;
+  md.push('## Top offense (all Legend II + III)', '');
+  table(['#', 'By 3★ rate (min 10 attacks)', '3★', 'Attacks', 'Avg ★'], T.attack.map((r, i) => [i + 1, who(r), pct(r.s3, r.la) + '%', r.la, r2(r.st / (r.la || 1))]));
+  table(['#', 'By average stars', 'Avg ★', 'Attacks'], T.stars.map((r, i) => [i + 1, who(r), r2(r.st / (r.la || 1)), r.la]));
+  table(['#', 'Most 3★ attacks', '3★'], T.most3.map((r, i) => [i + 1, who(r), r.s3]));
+  table(['#', 'Most offense trophies', 'Trophies', 'Attacks'], T.offtr.map((r, i) => [i + 1, who(r), r.ot, r.la]));
+  md.push('## Top defense', '');
+  table(['#', 'By lowest avg stars conceded (min 10 defenses)', 'Avg ★ conceded', 'Defenses'], T.defense.map((r, i) => [i + 1, who(r), r2(r.dst / (r.ld || 1)), r.ld]));
+  table(['#', 'Most 0★ defenses', '0★ held', 'Defenses'], T.zero.map((r, i) => [i + 1, who(r), r.dz, r.ld]));
+  table(['#', 'Most defense trophies', 'Trophies', 'Defenses'], T.deftr.map((r, i) => [i + 1, who(r), r.dt, r.ld]));
+  md.push('## Top trophies', '');
+  table(['#', 'Player', 'League trophies', 'Offense + defense'], T.trophies.map((r, i) => [i + 1, who(r), r.tr, `${r.ot} + ${r.dt}`]));
+
+  const t = SC.all;
+  md.push('## Armies', '', `${t.withCode.toLocaleString()} players with a known army, ${t.noCode.toLocaleString()} without. Each player counts once, with their whole-week offense attributed to their current army.`, '');
+  const groups = [...t.groups.values()].sort((a, b) => b.players - a.players).slice(0, 15);
+  table(['Army (main troops)', 'Players', 'Share', 'Avg ★', '3★ rate'], groups.map(g => [groupLabel(g.key), g.players, pct(g.players, t.withCode) + '%', r2(g.st / (g.uses || 1)), pct(g.s3, g.uses) + '%']));
+  const row3 = (m, f) => [...m].sort((a, b) => b[1].n - a[1].n).slice(0, 12).map(([k, x]) => [f(k), x.n, pct(x.n, t.G.att) + '%', r2(x.st / (x.n || 1)), pct(x.s3, x.n) + '%']);
+  md.push('### Strategies', ''); table(['Strategy', 'Attacks', 'Share', 'Avg ★', '3★ rate'], row3(t.strat, k => k));
+  md.push('### Openers', ''); table(['Opener', 'Attacks', 'Share', 'Avg ★', '3★ rate'], row3(t.opener, k => k));
+  md.push('### Heroes', ''); table(['Hero', 'Attacks', 'Share', 'Avg ★', '3★ rate'], row3(t.hero, k => k));
+  const cmp = (m, f) => [...m].sort((a, b) => b[1].p - a[1].p).slice(0, 12).map(([k, x]) => [f(k), x.p, pct(x.p, t.withCode) + '%', r2(x.st / (x.n || 1)), pct(x.s3, x.n) + '%']);
+  md.push('### Troops', ''); table(['Troop', 'Players', 'Share', 'Avg ★', '3★ rate'], cmp(t.comp.troop, id => idName('troop', id)));
+  md.push('### Spells', ''); table(['Spell', 'Players', 'Share', 'Avg ★', '3★ rate'], cmp(t.comp.spell, id => idName('spell', id)));
+  md.push('### Pets', ''); table(['Pet', 'Players', 'Share', 'Avg ★', '3★ rate'], cmp(t.comp.pet, k => k));
+  md.push('### Equipment', ''); table(['Equipment', 'Players', 'Share', 'Avg ★', '3★ rate'], cmp(t.comp.equip, k => k));
+  md.push('### Siege machines', ''); table(['Siege', 'Players', 'Share', 'Avg ★', '3★ rate'], [...cmp(t.siege, id => idName('siege', id)), ['No siege', t.noSiege.p, pct(t.noSiege.p, t.withCode) + '%', r2(t.noSiege.st / (t.noSiege.n || 1)), pct(t.noSiege.s3, t.noSiege.n) + '%']]);
+  md.push('### Dragon Duke', ''); table(['', 'Players', 'Avg ★', '3★ rate'], [['With Dragon Duke', t.duke[1].p, r2(t.duke[1].st / (t.duke[1].n || 1)), pct(t.duke[1].s3, t.duke[1].n) + '%'], ['Without', t.duke[0].p, r2(t.duke[0].st / (t.duke[0].n || 1)), pct(t.duke[0].s3, t.duke[0].n) + '%']]);
+  md.push('Per-league and per-town-hall versions of everything above are in `scopes/` and `armies/` (`L2`, `L3`, `th<N>`).', '');
+  return md.join('\n');
+}
+
+// ---------- main ----------
+const weeks = fs.existsSync(paths.weeksDir) ? fs.readdirSync(paths.weeksDir).filter(d => /^\d+$/.test(d)).map(Number).sort() : [];
+if (!weeks.length) { console.error(`no data in ${paths.weeksDir}: run the crawler first`); process.exit(1); }
+const todo = want === 'all' ? weeks : want === 'recent' ? weeks.slice(-2) : [want === 'latest' ? weeks.at(-1) : Number(want)];
+const SITE = loadSite(SRC);
+let last = null;
+for (const s of todo) last = processSeason(s, SITE) || last;
+if (last) writeJson(path.join(DATA_DIR, 'stats', 'current.json'), { schema: SCHEMA, season: last.season, generatedAt: last.generatedAt });

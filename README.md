@@ -1,0 +1,121 @@
+# legend-ranked-crawler
+
+Crawls **Legend League II and III** ranked groups from the Clash of Clans API and stores, for every player it can find,
+a compact record: **offensive performance, defensive performance, current army and town hall level**.
+
+## How it finds players
+
+```
+seeds (players + Legend I clans)
+  └─ /players/<tag>                                   league + currentLeagueGroupTag / currentLeagueSeasonId
+       └─ /leaguegroup/<group>/<season>?playerTag=<tag>   the 100 group members + THIS player's attack/defense log
+            ├─ repeat for the other 99 members (same group, so no profile call needed)
+            └─ each member's clan ─ /clans/<tag>/members ─ new Legend II/III players ─ their groups ─ ...
+```
+
+* `leaguegroup` only returns the attack/defense log of the player in `?playerTag=`, so each player costs one call; the 100-member list comes back every time and is not stored again.
+* Opponents are always inside the same group (verified on the sample in `docs/`), so groups are the unit of storage.
+* Work is picked by priority so every call is as productive as possible: **new logs for this week's groups → finalize last week's logs → profiles (find new groups) → clan scans (find new players) → live refresh**.
+* A profile call is only spent on a player who is **not already in a known group** this week, so profile calls ≈ number of groups, not number of players.
+* Legend I players are never crawled; their clans are scanned (clan-mates are often Legend II/III).
+
+## Seeding
+
+| What | Where |
+|---|---|
+| Player seeds (starts with `#RUYJGJ9Q` L2, `#GG2RQ9UPY` L3) | `seeds/players.txt`, or `npm run seed -- #TAG #TAG2`, or the `extra_seeds` workflow input, or `SEED_PLAYERS="#A #B"` |
+| Extra clan seeds | `seeds/clans.txt`, or `npm run seed -- --clan #CLANTAG` |
+| **Current Legend I clans** | `LEGEND1_ROSTER_URL` (or `LEGEND1_ROSTER_FILE`): the `leaderboard.json` your old repo publishes (`{ players: [{ clanTag, ... }] }`). Every distinct `clanTag` becomes a first-priority clan seed. |
+
+Seeds are remembered in the saved state, so a one-off `extra_seeds` input is enough. Extra `#` characters in tags are ignored (`##RUYJGJ9Q` works).
+
+## Running
+
+```bash
+export COC_API_KEY=...                       # key whitelisted for the proxy IP 45.79.218.79 (same setup as the old repo)
+export LEGEND1_ROSTER_URL=https://raw.githubusercontent.com/<you>/coc-leaderboard/data/leaderboard.json
+npm run crawl                                # one 30-minute crawl (MAX_MINUTES); resumable: stop any time, Ctrl-C saves
+npm run loop                                 # forever: crawl 30 min, analyze, break 30 min (RUN_MINUTES / BREAK_MINUTES)
+npm run stats                                # progress
+npm run analyze                              # coc-leaderboard style stats + report.md in data/stats/<season>/
+npm run export -- --season latest --ndjson   # one CSV row per player in data/export/<season>/
+npm run sync-site                            # refresh vendor/ army decoder from the live site
+```
+
+**Pacing:** every run crawls for 30 minutes and stops. `npm run loop` adds a 30-minute break after each run (after the analysis finishes). On GitHub Actions the workflow starts one run per hour (:05), so the break is the rest of the hour: about 25 minutes after a 30-minute crawl plus analyze/publish. Runs never overlap.
+
+GitHub Actions: add the repository secret **`COC_API_KEY`** (Settings > Secrets and variables > Actions; `COC_API_KEY_RANKED` also works and is preferred if set; the workflow fails early with a clear message if neither exists) and the variable `LEGEND1_ROSTER_URL`, then run **crawl-legend-ranked** (also scheduled once an hour).
+State and data live on the orphan branch `crawl-data` (one commit, force-pushed, so history never grows). `KEEP_WEEKS` (default 6 in the workflow) deletes older weeks.
+
+`scripts/test-local.sh` runs the whole loop against a mock API (`scripts/mock-api.mjs`) with no key needed.
+
+## Data layout (`data/`)
+
+```
+state/*.json.gz, meta.json, last-run.json     crawl frontier (players, clans, groups) and the last run's summary
+weeks/<seasonId>/groups/<groupTag>.json.gz    the data: one compact record per player, ~100 per file
+```
+
+Per player (`p["#TAG"]`):
+
+```
+l league tier (L2 / L3), n name, c clanTag, cn clanName, r rank in group, tr leagueTrophies, th town hall,
+aw al dw dl   attack wins/losses, defense wins/losses (the game's exact totals),
+o  [attacks, 3-star, 2-star, 1-star, 0-star, sum destruction %, sum trophies won attacking]                    offense
+d  [defenses, 3-star conceded, 2-star, 1-star, 0-star (held), sum destruction % conceded, sum trophies won defending] defense
+a  current army (armyShareCode of the latest ranked attack), at its unix time
+ok 1 when the log's attack/defense counts equal the game's totals, ts when read
+```
+
+Individual battles are **not** stored: the full league-group log is read once per player and reduced to `o` / `d`.
+`npm run export` turns this into `data/export/<season>/players.csv` (one row per player-week; `--ndjson` for JSON lines).
+
+## Analysis (`npm run analyze`, also run by the workflow after every crawl)
+
+Same outputs as coc-leaderboard's `analyze-ranked.js`, written to `data/stats/<season>/` (the workflow analyzes this week and last week):
+
+| File | Contents |
+|---|---|
+| `report.md` | **read this first**: star split (3/2/1/0★ for attacks and defenses), town hall composition per league, top offense, top defense, most 3★, offense and defense trophies, top trophies, most used armies, strategies, openers, heroes, troops, spells, pets, equipment, siege, Dragon Duke |
+| `scopes/<scope>.json` | totals (G), players per league, town hall mix with per-TH results, top-10 lists (attack, stars, most3, defense, zero, offtr, deftr, trophies) |
+| `armies/<scope>.json` | army groups with variants, heroes + equipment, openers, strategies with top performers, Dragon Duke, siege, troop / spell / pet / equipment usage |
+| `players/<xx>.json.gz` | every player's full record plus ranks among everyone, their town hall and their league (`[position, qualifiedTotal, qualified]`) |
+| `summary.json`, `meta.json`, `current.json` | all totals, definitions, pointer to the newest week |
+
+Scopes: `all`, `L2`, `L3` and one per town hall (`th17`, ...). Ranking metrics and minimums (10 attacks / 10 defenses) are the same as the old repo: 3★ rate uses the Wilson lower bound so small samples don't win.
+Armies are decoded with the website's own `armyids.js` / `army.js` / `stats.js` (copies in `vendor/`, refreshed from `https://legendstats.pages.dev/` by `npm run sync-site`, override with `SITE_BASE_URL`).
+
+**Army statistics are an approximation.** Each player has one army (their newest ranked attack), so a player counts once for usage, and their whole-week offense (attacks, stars, 3★) is credited to that army.
+Players who switch armies during the week blur this. Not available because the league-group log has no durations: the old "fastest 3★" ranking.
+
+## Things to know
+
+* **Current army** comes from `/players/<tag>/battlelog` (the league-group log has no army): the share code of the player's newest entry with `battleType: "ranked"` **and** `attack: true` (defenses, friendly/legend/other battle types are ignored). Costs one call per player; `ARMIES=0` skips it.
+* **Town hall** is free when a clan scan saw the player, otherwise one `/players/<tag>` call, once per player.
+* So a player costs 1 call (log) + up to 1 (army) + up to 1 (town hall, once).
+* **League of a group** is taken from the profile of the player that led to it. Previous-week groups (`CRAWL_PREVIOUS=1`) have an unknown league (`null`).
+* **Finalizing:** once the season id advances, last week's logs are re-read once (`FINALIZE=1`) so the stored week is complete (no army for old weeks; the army from the last live read is kept).
+* League trophies = offense trophies + defense trophies (defense log entries carry what the *defender* earned); checked on your sample: 916 + 48 = 964.
+* The current season id is read from the game (one profile call), with "anchor + n x 7 days" (`SEASON_ANCHOR`) only as a fallback.
+* If clan member entries carry no league field the crawler has to profile every clan member; the run summary counts these in `clanMembersNoLeague`.
+
+## Settings (environment variables)
+
+| Variable | Default | |
+|---|---|---|
+| `COC_API_KEY` (or `COC_API_KEY_RANKED`) | required | same secret names as the coc-leaderboard repo |
+| `COC_API_BASE` | RoyaleAPI proxy `https://cocproxy.royaleapi.dev/v1` | |
+| `MAX_RPS` / `CONCURRENCY` | 20 / 20 | request rate / parallel workers (`MAX_RPS=0` = unthrottled) |
+| `MAX_MINUTES` | 30 | time budget of one run |
+| `RUN_MINUTES` / `BREAK_MINUTES` | 30 / 30 | used by `npm run loop` |
+| `TARGET_LEAGUES` | `L2,L3` | which Legend tiers to crawl (`L1` allowed) |
+| `ARMIES` | 1 | read each player's battle log for their current army |
+| `REFRESH_HOURS` | 24 | re-read this week's logs when older (0 = never) |
+| `CLAN_TTL_HOURS` | 168 | re-scan clans after this long |
+| `CRAWL_PREVIOUS` | 0 | also crawl previous-week groups |
+| `FINALIZE` | 1 | final re-read of last week after rollover |
+| `KEEP_WEEKS` | 0 (all) | delete older weeks |
+| `MAX_CALLS` | 0 | stop after N calls (test runs) |
+| `DATA_DIR` | `data` | |
+
+Tag note: the crawler normalizes tags (`##ruyjgj9q` → `#RUYJGJ9Q`; the letter O becomes 0).

@@ -1,0 +1,73 @@
+name: crawl-legend-ranked   # crawl, then analyze
+on:
+  schedule:
+    - cron: '5 * * * *'              # once an hour: ~30 min crawl + a few min analyze/publish, then the rest of the hour is break
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Crawl time budget in minutes'
+        default: '30'
+      extra_seeds:
+        description: 'Extra player tags to seed (space or comma separated). They are remembered in the saved state.'
+        default: ''
+      crawl_previous:
+        description: 'Also crawl each profiled player''s previous-week group (1 = yes)'
+        default: '0'
+      armies:
+        description: 'Read each player''s current army from their battle log (1 = yes, 0 = skip, saves one call per player)'
+        default: '1'
+concurrency:
+  group: crawl-legend-ranked        # one run at a time: the data branch is a single state
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Check the CoC API key secret exists
+        env:
+          KEY: ${{ secrets.COC_API_KEY_RANKED || secrets.COC_API_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then echo "::error::Missing secret. Add COC_API_KEY (or COC_API_KEY_RANKED) under Settings > Secrets and variables > Actions > New repository secret. Create the key at developer.clashofclans.com with IP 45.79.218.79 (RoyaleAPI proxy)."; exit 1; fi
+      - name: Restore previous data (orphan 'crawl-data' branch)
+        run: |
+          URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git clone --depth 1 --branch crawl-data "$URL" data || { mkdir data; git -C data init -q -b crawl-data; git -C data remote add origin "$URL"; }
+      - name: Crawl
+        env:
+          COC_API_KEY: ${{ secrets.COC_API_KEY }}
+          COC_API_KEY_RANKED: ${{ secrets.COC_API_KEY_RANKED }}   # optional: a dedicated key, used first if set
+          COC_API_BASE: ${{ vars.COC_API_BASE || 'https://cocproxy.royaleapi.dev/v1' }}
+          LEGEND1_ROSTER_URL: ${{ vars.LEGEND1_ROSTER_URL }}   # e.g. https://raw.githubusercontent.com/<you>/coc-leaderboard/data/leaderboard.json
+          SEED_PLAYERS: ${{ github.event.inputs.extra_seeds }}
+          CRAWL_PREVIOUS: ${{ github.event.inputs.crawl_previous || '0' }}
+          ARMIES: ${{ github.event.inputs.armies || '1' }}
+          MAX_MINUTES: ${{ github.event.inputs.minutes || '30' }}
+          MAX_RPS: ${{ vars.MAX_RPS || '20' }}
+          KEEP_WEEKS: ${{ vars.KEEP_WEEKS || '6' }}
+          DATA_DIR: data
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: node src/crawl.mjs
+      - name: Refresh the army decoder from the live site (keeps vendored copies if unreachable)
+        if: always()
+        run: node scripts/sync-site-sources.mjs vendor
+      - name: Analyze (stats + report.md for this and last week)
+        if: always()
+        env:
+          DATA_DIR: data
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: node src/analyze.mjs --season recent
+      - name: Publish (single-commit branch so history never grows)
+        if: always()
+        working-directory: data
+        run: |
+          git config user.name "crawler"; git config user.email "crawler@users.noreply.github.com"
+          git checkout --orphan fresh
+          git add -A
+          git commit -q -m "snapshot $(date -u +%FT%TZ)"
+          git push -f origin fresh:crawl-data

@@ -1,0 +1,2 @@
+# Optional extra clan tags to scan, one per line (anything after the tag is a comment).
+# The current Legend I clans are added automatically from the roster (see README: LEGEND1_ROSTER_URL).
