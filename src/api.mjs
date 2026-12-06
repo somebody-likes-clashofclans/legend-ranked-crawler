@@ -38,7 +38,12 @@ export async function api(pathname) {
       apiStats.errors[kind + ':network'] = (apiStats.errors[kind + ':network'] || 0) + 1;
       await sleep(Math.min(1000 * 2 ** attempt, 8000)); continue;
     }
-    if (res.status === 200) return res.json();
+    if (res.status === 200) { // the 30 s timeout also covers reading the body: a stalled body must retry, not crash the run
+      try { return await res.json(); } catch {
+        apiStats.errors[kind + ':network'] = (apiStats.errors[kind + ':network'] || 0) + 1;
+        await sleep(Math.min(1000 * 2 ** attempt, 8000)); continue;
+      }
+    }
     if (res.status === 404) return null;
     await noteErr(kind, res);
     if (res.status === 403) { // bad key / IP not whitelisted

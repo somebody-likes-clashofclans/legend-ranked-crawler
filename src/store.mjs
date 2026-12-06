@@ -1,9 +1,9 @@
 import fs from 'node:fs';
-import { paths, readGz, writeGz, readJson, writeJson } from './lib.mjs';
+import { paths, readGz, writeGz, readJson, writeJson, readPlayers, writePlayers } from './lib.mjs';
 
 // Everything the crawler remembers between runs.
 //
-//  state/players.json.gz   tag -> { n name, c clanTag, cn clanName, th, l league tier (L1/L2/L3/other), ln league name,
+//  state/players/NN.json.gz (sharded by tag hash; was one players.json.gz, which hit GitHub's 100 MB limit)   tag -> { n name, c clanTag, cn clanName, th, l league tier (L1/L2/L3/other), ln league name,
 //                                   cg [groupTag, season] this week's ranked group, pg [groupTag, season] last week's,
 //                                   pt profile fetched (unix s), lt { season: unix s of last log fetch }, x 1 = player gone, sd 1 = seed }
 //  state/clans.json.gz     tag -> { n name, ts last scanned, m members, lg legend members, src 'l1' | 'seed' }
@@ -12,7 +12,7 @@ import { paths, readGz, writeGz, readJson, writeJson } from './lib.mjs';
 //  weeks/<season>/groups/<groupTag>.json.gz   the actual data: one compact record per player (see README)
 export class Store {
   constructor() {
-    this.players = readGz(paths.players, {});
+    this.players = readPlayers();
     this.clans = readGz(paths.clans, {});
     this.groups = readGz(paths.groups, {});
     this.meta = readJson(paths.meta, {});
@@ -34,7 +34,7 @@ export class Store {
   }
 
   save() {
-    writeGz(paths.players, this.players);
+    writePlayers(this.players);
     writeGz(paths.clans, this.clans);
     writeGz(paths.groups, this.groups);
     writeJson(paths.meta, this.meta, true);

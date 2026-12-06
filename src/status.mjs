@@ -1,6 +1,6 @@
 // npm run stats : what the crawler knows and how far along the current week is
-import { readGz, readJson, paths, SEASON_SECONDS, iso } from './lib.mjs';
-const players = readGz(paths.players, {}), clans = readGz(paths.clans, {}), groups = readGz(paths.groups, {}), meta = readJson(paths.meta, {});
+import { readGz, readJson, readPlayers, paths, SEASON_SECONDS, iso } from './lib.mjs';
+const players = readPlayers(), clans = readGz(paths.clans, {}), groups = readGz(paths.groups, {}), meta = readJson(paths.meta, {});
 const season = meta.season;
 const by = {}; for (const p of Object.values(players)) by[p.l || 'unknown'] = (by[p.l || 'unknown'] || 0) + 1;
 const logged = s => Object.values(players).filter(p => p.lt?.[s]).length;

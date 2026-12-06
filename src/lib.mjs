@@ -37,6 +37,29 @@ export function writeGz(file, obj) {
   fs.writeFileSync(tmp, zlib.gzipSync(JSON.stringify(obj), { level: 6 }));
   fs.renameSync(tmp, file);
 }
+// ---------- sharded players state ----------
+// One players.json.gz outgrew GitHub's 100 MB per-file push limit (~4.9M players), so the map is split across
+// PLAYER_SHARDS files by a stable hash of the tag. Reading merges whatever shards exist (any shard count) and
+// falls back to the legacy single file, so old data migrates on the first save.
+export const PLAYER_SHARDS = Number(env.PLAYER_SHARDS || 64);
+const shardOf = (tag, n) => { let h = 2166136261; for (let i = 0; i < tag.length; i++) { h ^= tag.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0) % n; };
+export function readPlayers() {
+  const out = {};
+  if (fs.existsSync(paths.playersDir)) {
+    for (const f of fs.readdirSync(paths.playersDir).filter(f => /^\d+\.json\.gz$/.test(f)).sort()) Object.assign(out, readGz(path.join(paths.playersDir, f), {}));
+    if (Object.keys(out).length) return out;
+  }
+  return readGz(paths.players, {});
+}
+export function writePlayers(players) {
+  const parts = Array.from({ length: PLAYER_SHARDS }, () => ({}));
+  for (const [tag, p] of Object.entries(players)) parts[shardOf(tag, PLAYER_SHARDS)][tag] = p;
+  fs.mkdirSync(paths.playersDir, { recursive: true });
+  const keep = new Set();
+  parts.forEach((part, i) => { const name = String(i).padStart(2, '0') + '.json.gz'; keep.add(name); writeGz(path.join(paths.playersDir, name), part); });
+  for (const f of fs.readdirSync(paths.playersDir)) if (!keep.has(f)) fs.rmSync(path.join(paths.playersDir, f), { force: true }); // stale shards from a different shard count
+  fs.rmSync(paths.players, { force: true });                                                                                   // legacy single file
+}
 export function readJson(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
@@ -63,7 +86,8 @@ export const parseTags = s => String(s || '').split(/[\s,;]+/).filter(t => /^#*[
 // ---------- layout ----------
 export const DATA_DIR = env.DATA_DIR || 'data';
 export const paths = {
-  players: path.join(DATA_DIR, 'state', 'players.json.gz'),
+  players: path.join(DATA_DIR, 'state', 'players.json.gz'),        // legacy single file (read for migration, then removed)
+  playersDir: path.join(DATA_DIR, 'state', 'players'),             // sharded: players/00.json.gz ... (each stays far below GitHub's 100 MB file limit)
   clans: path.join(DATA_DIR, 'state', 'clans.json.gz'),
   groups: path.join(DATA_DIR, 'state', 'groups.json.gz'),
   meta: path.join(DATA_DIR, 'state', 'meta.json'),
