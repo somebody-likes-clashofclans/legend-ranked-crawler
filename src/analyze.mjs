@@ -69,9 +69,12 @@ function openerIconPaths(SITE, raw, code) {
 }
 
 // ---------- accumulators ----------
+// Hit rate = 3-star rate. The distribution only counts players with HIT_MIN+ logged attacks: 20 five-percent buckets (0-4.9% ... 95-99.9%) plus b[20] = exactly 100%.
+const HIT_MIN = 20;
+const mkHit = () => ({ min: HIT_MIN, n: 0, perfect: 0, b: new Array(21).fill(0) });
 const mkG = () => ({ tracked: 0, players: 0, active: 0, attGame: 0, defGame: 0, att: 0, st: 0, s3: 0, pct: 0, def: 0, dst: 0, dpct: 0, ot: 0, dt: 0, complete: 0, astars: [0, 0, 0, 0], dstars: [0, 0, 0, 0] });
 const mkScope = () => ({
-  G: mkG(), withCode: 0, noCode: 0, groups: new Map(), siege: new Map(), noSiege: { n: 0, p: 0, st: 0, s3: 0, pct: 0 }, leagues: new Map(), thMix: new Map(),
+  G: mkG(), hit: mkHit(), withCode: 0, noCode: 0, groups: new Map(), siege: new Map(), noSiege: { n: 0, p: 0, st: 0, s3: 0, pct: 0 }, leagues: new Map(), thMix: new Map(),
   hero: new Map(), opener: new Map(), strat: new Map(),                 // filled by the site's tallyArmyStats / noteStratPlayer
   duke: [0, 1].map(() => ({ n: 0, p: 0, st: 0, s3: 0, pct: 0 })),
   comp: { troop: new Map(), spell: new Map(), pet: new Map(), equip: new Map() },
@@ -161,6 +164,7 @@ function processSeason(season, SITE) {
         if (row.logged) {
           G.att += row.la; G.st += row.st; G.s3 += row.s3; G.pct += row.pct; G.ot += row.ot; for (let i = 0; i < 4; i++) G.astars[i] += row.ah[i];
           G.def += row.ld; G.dst += row.dst; G.dpct += row.dpct; G.dt += row.dt; for (let i = 0; i < 4; i++) G.dstars[i] += row.dh[i];
+          if (row.la >= HIT_MIN) { const h = t.hit; h.n++; if (row.s3 >= row.la) { h.perfect++; h.b[20]++; } else h.b[Math.min(19, Math.floor(100 * row.s3 / row.la / 5))]++; }
           G.complete += row.ok; if (row.la || row.ld) G.players++; if (row.na >= MIN_ATK) G.active++;
           tm.la += row.la; tm.st += row.st; tm.s3 += row.s3; tm.pct += row.pct; tm.ot += row.ot; tm.ld += row.ld; tm.dst += row.dst; tm.dt += row.dt;
         }
@@ -216,7 +220,7 @@ function processSeason(season, SITE) {
     summary[k] = { ...G, rates: { avgStars: r2(G.st / (G.att || 1)), avg3: pct(G.s3, G.att), avgDestruction: r2(G.pct / (G.att || 1)), defAvgStars: r2(G.dst / (G.def || 1)), def3: pct(G.dstars[3], G.def), def0: pct(G.dstars[0], G.def) } };
     const L = poolFor(k);
     writeJson(path.join(out, 'scopes', `${k}.json`), {
-      schema: SCHEMA, scope: k, week, generatedAt, G: summary[k], leagues: [...t.leagues.values()].sort((a, b) => b.lid - a.lid),
+      schema: SCHEMA, scope: k, week, generatedAt, G: summary[k], hitrate: t.hit, leagues: [...t.leagues.values()].sort((a, b) => b.lid - a.lid),
       thMix: [...t.thMix.values()].sort((a, b) => b.th - a.th).map(x => ({ ...x, share: pct(x.n, G.tracked) })), tops: L ? tops(L) : tops({}),
     });
 
