@@ -25,7 +25,8 @@ const ARMIES = (env.ARMIES ?? '1') !== '0';                 // read /battlelog o
 const BATTLE_TYPES = (env.BATTLE_TYPES || 'ranked').split(',').map(s => s.trim().toLowerCase()); // only battleType "ranked" counts
 const CRAWL_PREVIOUS = (env.CRAWL_PREVIOUS ?? '0') === '1'; // also crawl each profiled player's previous-week group (league of that group is unknown)
 const FINALIZE = (env.FINALIZE ?? '1') !== '0';             // after the week rolls over, re-read last week's logs once so they are final
-const REFRESH_HOURS = Number(env.REFRESH_HOURS ?? 24);      // re-read this week's logs when older than this (0 = never)
+const REFRESH_HOURS = Number(env.REFRESH_HOURS ?? 2);       // re-read this week's logs when older than this (0 = never); stalest first, so the crawl keeps cycling through everyone
+const NO_GROUP_AFTER_HOURS = Number(env.NO_GROUP_AFTER_HOURS ?? 6); // a Legend II/III player with no ranked group this long into the week isn't in one: stop re-profiling them until next week
 const CLAN_TTL_HOURS = Number(env.CLAN_TTL_HOURS ?? 168);   // re-scan a clan after this long (finds newly promoted members)
 const FINAL_WINDOW_HOURS = Number(env.FINAL_WINDOW_HOURS ?? 24); // the final army sweep only runs this long after a week ended (older battle logs no longer hold that week)
 const PROFILE_RETRY_MIN = Number(env.PROFILE_RETRY_MIN ?? 360);
@@ -56,6 +57,7 @@ function needProfile(p) {
   if (p.l === 'other' || p.l === 'L1') return false;
   if (p.l && !TARGETS.has(p.l)) return false;
   if (p.cg && p.cg[1] >= cur()) return false;
+  if (p.ng === cur()) return false;              // profiled: no ranked group this week
   if (p.pt && nowSec() - p.pt < PROFILE_RETRY_MIN * 60) return false;
   return true;
 }
@@ -143,6 +145,7 @@ async function doProfile(tag) {
     const g = norm(cgT); p.cg = [g, cs];
     registerGroup(cs, g, tier); enqueueLog(cs, g, tag, tier);
   }
+  if (!(cs >= cur() && cgT) && nowSec() > cur() + NO_GROUP_AFTER_HOURS * 3600) p.ng = cur(); // no group this week (checked again next week)
   if (CRAWL_PREVIOUS && res.previousLeagueSeasonId && res.previousLeagueGroupTag) {
     const g = norm(res.previousLeagueGroupTag); p.pg = [g, res.previousLeagueSeasonId];
     registerGroup(p.pg[1], g, null); enqueueLog(p.pg[1], g, tag, null);
@@ -226,6 +229,7 @@ async function doLogs(job) {
     const known = S.players[m.tag]; if (known?.th && !r.th) r.th = known.th;
   });
   const me = gf.p[tag] ||= {};
+  const prevAttacks = me.o ? me.o[0] : -1;
   Object.assign(me, summarize(res.attackLogs, res.defenseLogs));
   const own = members.find(m => m.tag === tag);
   me.ok = !!own && own.aw + own.al === me.o[0] && own.dw + own.dl === me.d[0] ? 1 : 0; // log is complete when it matches the game's own win/loss totals
@@ -238,8 +242,11 @@ async function doLogs(job) {
   }
   if (p.th) me.th = p.th;
   if (ARMIES && season === cur()) {
-    const army = await latestArmy(tag);
-    if (army) { me.a = army[0]; me.at = army[1]; c.armyFound++; } else c.armyNone++; // keep the previous army if the log has none now
+    if (kind === 'refresh' && me.a && me.o[0] === prevAttacks) c.armySkipped = (c.armySkipped || 0) + 1; // no new attacks since the last read: the army can't have changed, save the call
+    else {
+      const army = await latestArmy(tag);
+      if (army) { me.a = army[0]; me.at = army[1]; c.armyFound++; } else c.armyNone++; // keep the previous army if the log has none now
+    }
   } else if (ARMIES && kind === 'final' && !me.a && !me.af && armySweepOpen()) {
     // week is over: everyone who still has no army gets one last look at their battle log (only attacks inside that week count)
     const army = await latestArmy(tag, season);
@@ -294,9 +301,26 @@ function nextTask() {
   for (const q of [qClan0, qClan1]) while ((j = q.pop())) { queuedClan.delete(j); const cl = S.clans[j]; if (cl && !cl.ts && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
   while ((j = qRefresh.pop())) { if (logWanted('refresh', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   while ((j = qClan2.pop())) { const cl = S.clans[j]; if (cl && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
+  // nothing left but time remains: queue the next lap of refreshes (at most once a minute)
+  if (Date.now() - lastTopUp > 60_000 && Date.now() < deadline - 30_000) { lastTopUp = Date.now(); if (topUpRefresh()) return nextTask(); }
   return null;
 }
 const keyOfTask = t => t.t === 'army' ? `A${t.season}|${t.tag}` : t.t === 'log' ? `L${t.season}|${t.tag}` : t.t === 'profile' ? 'P' + t.tag : 'C' + t.tag;
+
+// Everyone in this week's groups whose log is older than REFRESH_HOURS, stalest first. Called at the start of a run and again
+// whenever all other work is done, so after discovery finishes the crawl keeps cycling through every player until the time is up.
+let lastTopUp = 0;
+function topUpRefresh() {
+  if (!(REFRESH_HOURS > 0)) return 0;
+  const jobs = [];
+  for (const g of Object.values(S.groups)) {
+    if (g.s !== cur() || !g.l) continue;
+    for (const t of g.m) if (logWanted('refresh', g.s, t)) jobs.push({ lt: S.players[t].lt[g.s], j: { kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l } });
+  }
+  jobs.sort((a, b) => a.lt - b.lt);
+  for (const x of jobs) qRefresh.push(x.j);
+  return jobs.length;
+}
 
 function buildQueues() {
   // players that still need a profile (seeds first)
@@ -315,9 +339,9 @@ function buildQueues() {
     for (const t of g.m) {
       enqueueLog(g.s, g.g, t, g.l);
       if (ARMIES && g.s === prev() && finalPending() && armySweepOpen() && S.players[t]?.lt?.[g.s] >= g.s + SEASON_SECONDS) qArmy.push({ season: g.s, group: g.g, tag: t, league: g.l });
-      if (g.s === cur() && REFRESH_HOURS > 0 && logWanted('refresh', g.s, t)) qRefresh.push({ kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l });
     }
   }
+  topUpRefresh();
 }
 
 // The current ranked season id comes from the game (one profile call), not from arithmetic: only when no profile is
