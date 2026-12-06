@@ -99,6 +99,16 @@ Players who switch armies during the week blur this. Not available because the l
 * The current season id is read from the game (one profile call), with "anchor + n x 7 days" (`SEASON_ANCHOR`) only as a fallback.
 * If clan member entries carry no league field the crawler has to profile every clan member; the run summary counts these in `clanMembersNoLeague`.
 
+## Final stats of a week
+
+When the ranked week ends (Monday 05:00 UTC, i.e. Sunday 9 pm PST / 10 pm PDT in Los Angeles) the next crawl run switches to **finalizing** before it does anything else:
+
+1. every group of the finished week is re-read once, so the stored logs are complete;
+2. **everyone who still has no army** gets a last look at their battle log. Only ranked attacks made *inside the finished week* count, because the log already holds attacks of the new week (the sweep runs for `FINAL_WINDOW_HOURS`, default 24, after the week ended; after that the old battle logs no longer hold that week);
+3. when nothing is left (and nothing failed) the crawler writes `finalSeason` / `finalAt` to `state/meta.json`. The analysis then marks that week `final: true` in `stats/<season>/meta.json` and `report.md`, writes `stats/final.json` (pointer to the newest final week) and the workflow publishes the week once as the branch `final-<season>`.
+
+The hourly runs continue the sweep until it is complete, so a big week simply finishes over a few runs. The new week's logs start right after.
+
 ## Settings (environment variables)
 
 | Variable | Default | |
@@ -114,6 +124,7 @@ Players who switch armies during the week blur this. Not available because the l
 | `CLAN_TTL_HOURS` | 168 | re-scan clans after this long |
 | `CRAWL_PREVIOUS` | 0 | also crawl previous-week groups |
 | `FINALIZE` | 1 | final re-read of last week after rollover |
+| `FINAL_WINDOW_HOURS` | 24 | how long after a week ended the no-army sweep still runs |
 | `KEEP_WEEKS` | 0 (all) | delete older weeks |
 | `MAX_CALLS` | 0 | stop after N calls (test runs) |
 | `DATA_DIR` | `data` | |

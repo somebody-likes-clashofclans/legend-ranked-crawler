@@ -259,7 +259,7 @@ function processSeason(season, SITE) {
   for (const [sk, s] of shards) writeGz(path.join(out, 'players', `${sk}.json.gz`), s);
 
   writeJson(path.join(out, 'meta.json'), {
-    schema: SCHEMA, week, generatedAt, groups: nGroups, players: rows.length, playerShards: shards.size, thresholds: { minAttacks: MIN_ATK, minDefenses: MIN_DEF }, siteDecoderHash: SITE.hash,
+    schema: SCHEMA, week, generatedAt, final: isFinal(season), finalizedAt: isFinal(season) ? STATE_META.finalAt || null : null, groups: nGroups, players: rows.length, playerShards: shards.size, thresholds: { minAttacks: MIN_ATK, minDefenses: MIN_DEF }, siteDecoderHash: SITE.hash,
     scopes: Object.keys(SC),
     definitions: {
       o: 'offense: attacks, 3-star, 2-star, 1-star, 0-star, sum destruction %, sum trophies won attacking',
@@ -281,7 +281,7 @@ function report(season, SC, summary, rows, SITE, idName, generatedAt, poolFor) {
   const groupLabel = key => (!key ? 'No troops' : key.startsWith('family:') ? key.slice(7).replace(/\b\w/g, c => c.toUpperCase()) : key.split(',').map(id => idName('troop', id)).join(' + '));
   const md = [];
   const table = (head, body) => md.push(`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`, ...body.map(r => `| ${r.join(' | ')} |`), '');
-  md.push(`# Legend ranked week ${iso(season).slice(0, 10)}`, '', `Generated ${generatedAt}. ${rows.length.toLocaleString()} players. Season id \`${season}\`.`, '');
+  md.push(`# Legend ranked week ${iso(season).slice(0, 10)}${isFinal(season) ? ' (FINAL)' : ''}`, '', `Generated ${generatedAt}.${isFinal(season) ? ' This week is final: every log was re-read after it ended and everyone without an army got a last look.' : ''} ${rows.length.toLocaleString()} players. Season id \`${season}\`.`, '');
 
   md.push('## Attack and defense results', '');
   table(['Scope', 'Players', 'Attacks', 'Avg ★', '3★', '2★', '1★', '0★', 'Avg destr.', 'Avg offense trophies/player'],
@@ -334,7 +334,13 @@ function report(season, SC, summary, rows, SITE, idName, generatedAt, poolFor) {
 const weeks = fs.existsSync(paths.weeksDir) ? fs.readdirSync(paths.weeksDir).filter(d => /^\d+$/.test(d)).map(Number).sort() : [];
 if (!weeks.length) { console.error(`no data in ${paths.weeksDir}: run the crawler first`); process.exit(1); }
 const todo = want === 'all' ? weeks : want === 'recent' ? weeks.slice(-2) : [want === 'latest' ? weeks.at(-1) : Number(want)];
+const STATE_META = (() => { try { return JSON.parse(fs.readFileSync(paths.meta, 'utf8')); } catch { return {}; } })();
+const isFinal = season => STATE_META.finalSeason === season; // set by the crawler once the week's logs and armies are complete
 const SITE = loadSite(SRC);
 let last = null;
 for (const s of todo) last = processSeason(s, SITE) || last;
 if (last) writeJson(path.join(DATA_DIR, 'stats', 'current.json'), { schema: SCHEMA, season: last.season, generatedAt: last.generatedAt });
+// pointer to the newest FINAL week (the one the crawler finished after the week ended)
+if (STATE_META.finalSeason && fs.existsSync(path.join(DATA_DIR, 'stats', String(STATE_META.finalSeason)))) {
+  writeJson(path.join(DATA_DIR, 'stats', 'final.json'), { schema: SCHEMA, season: STATE_META.finalSeason, finalizedAt: STATE_META.finalAt || null });
+}

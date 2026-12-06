@@ -10,6 +10,7 @@
 // Work is picked in priority order, so each call is as productive as possible:
 //   1 new logs for this week's groups   2 finalize last week's logs   3 profiles (finds new groups)
 //   4 clan scans (finds new players)    5 live refresh of this week's logs / old clans
+import fs from 'node:fs';
 import { env, nowSec, norm, enc, sleep, legendTier, leagueOf, readTagFile, parseTags, readJson, writeJson, paths, SEASON_SECONDS, DATA_DIR } from './lib.mjs';
 import { api, apiStats, API_KEY, API_BASE } from './api.mjs';
 import { Store } from './store.mjs';
@@ -26,6 +27,7 @@ const CRAWL_PREVIOUS = (env.CRAWL_PREVIOUS ?? '0') === '1'; // also crawl each p
 const FINALIZE = (env.FINALIZE ?? '1') !== '0';             // after the week rolls over, re-read last week's logs once so they are final
 const REFRESH_HOURS = Number(env.REFRESH_HOURS ?? 24);      // re-read this week's logs when older than this (0 = never)
 const CLAN_TTL_HOURS = Number(env.CLAN_TTL_HOURS ?? 168);   // re-scan a clan after this long (finds newly promoted members)
+const FINAL_WINDOW_HOURS = Number(env.FINAL_WINDOW_HOURS ?? 24); // the final army sweep only runs this long after a week ended (older battle logs no longer hold that week)
 const PROFILE_RETRY_MIN = Number(env.PROFILE_RETRY_MIN ?? 360);
 const SEASON_ANCHOR = Number(env.SEASON_ANCHOR || 1796014800); // any known season id; others are +/- 7 days
 const KEEP_WEEKS = Number(env.KEEP_WEEKS || 0);             // 0 = keep every week
@@ -37,7 +39,7 @@ const started = Date.now();
 const deadline = started + MAX_MINUTES * 60_000;
 let stopping = false, fatal = null;
 const c = { log: 0, logFinal: 0, logRefresh: 0, profile: 0, clan: 0, fail: 0, newPlayers: 0, newGroups: 0, newClans: 0,
-            logMismatch: 0, armyFound: 0, armyNone: 0, thFetched: 0, gone: 0, leagueNames: {}, seedsOutsideTarget: [], clanMembersNoLeague: 0 };
+            logMismatch: 0, armyFound: 0, armyNone: 0, armyFinal: 0, armyFinalNone: 0, finalFail: 0, thFetched: 0, gone: 0, leagueNames: {}, seedsOutsideTarget: [], clanMembersNoLeague: 0 };
 
 // ---------- time / season ----------
 const anchorSeason = () => SEASON_ANCHOR + Math.floor((nowSec() - SEASON_ANCHOR) / SEASON_SECONDS) * SEASON_SECONDS;
@@ -46,7 +48,7 @@ const prev = () => S.meta.season - SEASON_SECONDS;
 
 // ---------- queues ----------
 class Queue { constructor() { this.a = []; this.i = 0; } push(x) { this.a.push(x); } pop() { return this.i < this.a.length ? this.a[this.i++] : undefined; } get size() { return this.a.length - this.i; } }
-const qNew = new Queue(), qFinal = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
+const qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
 const queuedLog = new Set(), queuedProf = new Set(), queuedClan = new Set(), inflight = new Set();
 
 function needProfile(p) {
@@ -179,12 +181,15 @@ function parseBattleTime(s) { // 20261028T123456.000Z
 // The player's current army = armyShareCode of their most recent ranked attack in /battlelog
 // (the league-group log has no army). Returns [code, unixTime] or null.
 let battleShapeLogged = false;
-async function latestArmy(tag) {
+async function latestArmy(tag, season = 0) {
   const bl = await api(`/players/${enc(tag)}/battlelog`);
-  const items = (bl?.items || (Array.isArray(bl) ? bl : [])).filter(e => e.attack === true && e.armyShareCode && BATTLE_TYPES.includes(String(e.battleType || '').toLowerCase())); // ranked AND attack: true
+  if (bl === undefined) return undefined; // API failure: caller may retry later
+  let items = (bl?.items || (Array.isArray(bl) ? bl : [])).filter(e => e.attack === true && e.armyShareCode && BATTLE_TYPES.includes(String(e.battleType || '').toLowerCase())); // ranked AND attack: true
+  const t = e => parseBattleTime(e.battleTimestamp ?? e.time ?? (typeof e.battleTime === 'string' ? e.battleTime : ''));
+  // Finalizing an old week: the battle log now also holds attacks of the NEW week, so only attacks inside that week count.
+  if (season) { const timed = items.filter(e => t(e) > 0); if (timed.length) items = timed.filter(e => t(e) >= season && t(e) < season + SEASON_SECONDS); }
   if (!battleShapeLogged && items.length) { battleShapeLogged = true; console.log('first ranked attack in battlelog:', JSON.stringify(items[0]).slice(0, 600)); }
   if (!items.length) return null;
-  const t = e => parseBattleTime(e.battleTimestamp ?? e.time ?? (typeof e.battleTime === 'string' ? e.battleTime : ''));
   const best = items.reduce((b, e) => (t(e) > t(b) ? e : b), items[0]); // newest by time (log order if no times)
   return [best.armyShareCode, t(best)];
 }
@@ -235,6 +240,11 @@ async function doLogs(job) {
   if (ARMIES && season === cur()) {
     const army = await latestArmy(tag);
     if (army) { me.a = army[0]; me.at = army[1]; c.armyFound++; } else c.armyNone++; // keep the previous army if the log has none now
+  } else if (ARMIES && kind === 'final' && !me.a && !me.af && armySweepOpen()) {
+    // week is over: everyone who still has no army gets one last look at their battle log (only attacks inside that week count)
+    const army = await latestArmy(tag, season);
+    if (army === undefined) c.finalFail++;
+    else { me.af = 1; if (army) { me.a = army[0]; me.at = army[1]; c.armyFinal++; } else c.armyFinalNone++; }
   }
   p.lt[season] = nowSec();
   const keep = Object.keys(p.lt).sort().slice(-3); // remember only the latest 3 seasons
@@ -254,9 +264,30 @@ async function doLogs(job) {
   return true;
 }
 
+// Army-only pass for a finished week: players whose final log is already stored but who never got an army.
+async function doArmy(job) {
+  const { season, group, tag } = job;
+  if (!fs.existsSync(paths.groupFile(season, group))) return true; // no stored file for that group: nothing to complete
+  const gf = S.groupFile(season, group, job.league);
+  const me = gf.p[tag];
+  if (!me || me.a || me.af) return true;       // nothing to do (already has an army / already looked)
+  const army = await latestArmy(tag, season);
+  if (army === undefined) { c.finalFail++; return false; }
+  me.af = 1; if (army) { me.a = army[0]; me.at = army[1]; c.armyFinal++; } else c.armyFinalNone++;
+  return true;
+}
+
 // ---------- scheduler ----------
+// A finished week is "final" once its logs are re-read and everyone without an army has been looked at. Until then that work
+// goes BEFORE the new week's logs, so the sweep runs right after the week ends (battle logs keep rolling forward).
+const armySweepOpen = () => nowSec() < cur() + FINAL_WINDOW_HOURS * 3600; // cur() is when the previous week ended
+const finalPending = () => !!(FINALIZE || ARMIES) && S.meta.finalSeason !== prev();
 function nextTask() {
   let j;
+  if (finalPending()) {
+    while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+    while ((j = qArmy.pop())) { if (!inflight.has(`A${j.season}|${j.tag}`)) return { t: 'army', ...j }; }
+  }
   while ((j = qNew.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
@@ -265,7 +296,7 @@ function nextTask() {
   while ((j = qClan2.pop())) { const cl = S.clans[j]; if (cl && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
   return null;
 }
-const keyOfTask = t => t.t === 'log' ? `L${t.season}|${t.tag}` : t.t === 'profile' ? 'P' + t.tag : 'C' + t.tag;
+const keyOfTask = t => t.t === 'army' ? `A${t.season}|${t.tag}` : t.t === 'log' ? `L${t.season}|${t.tag}` : t.t === 'profile' ? 'P' + t.tag : 'C' + t.tag;
 
 function buildQueues() {
   // players that still need a profile (seeds first)
@@ -283,6 +314,7 @@ function buildQueues() {
     if (!g.l && !CRAWL_PREVIOUS) continue;
     for (const t of g.m) {
       enqueueLog(g.s, g.g, t, g.l);
+      if (ARMIES && g.s === prev() && finalPending() && armySweepOpen() && S.players[t]?.lt?.[g.s] >= g.s + SEASON_SECONDS) qArmy.push({ season: g.s, group: g.g, tag: t, league: g.l });
       if (g.s === cur() && REFRESH_HOURS > 0 && logWanted('refresh', g.s, t)) qRefresh.push({ kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l });
     }
   }
@@ -308,8 +340,8 @@ async function worker() {
     if (!t) { if (!inflight.size) break; await sleep(150); continue; }
     const k = keyOfTask(t); inflight.add(k);
     try {
-      const ok = t.t === 'log' ? await doLogs(t) : t.t === 'profile' ? await doProfile(t.tag) : await doClan(t.tag);
-      if (!ok && t.t === 'log') queuedLog.delete(`${t.season}|${t.tag}`);
+      const ok = t.t === 'army' ? await doArmy(t) : t.t === 'log' ? await doLogs(t) : t.t === 'profile' ? await doProfile(t.tag) : await doClan(t.tag);
+      if (!ok && t.t === 'log') { queuedLog.delete(`${t.season}|${t.tag}`); if (t.kind === 'final') c.finalFail++; }
     } catch (e) { fatal = e; } finally { inflight.delete(k); }
   }
 }
@@ -343,7 +375,7 @@ function writeProgress(state = 'crawling') {
       totals: { players: Object.keys(S.players).length, clans: Object.keys(S.clans).length, groups: Object.keys(S.groups).length,
                 weekGroups: wk.length, weekPlayersInGroups: wk.reduce((n, g) => n + g.m.length, 0), playersWithLogsThisWeek: withLogs },
       playersByLeague: byLeague,
-      remaining: { newLogs: qNew.size, finalLogs: qFinal.size, profiles: qProf.size, clans: qClan0.size + qClan1.size },
+      remaining: { newLogs: qNew.size, finalLogs: qFinal.size, armySweep: qArmy.size, profiles: qProf.size, clans: qClan0.size + qClan1.size },
     });
   } catch (e) { console.warn('progress file not written:', e.message); }
 }
@@ -377,6 +409,11 @@ await Promise.all(Array.from({ length: CONCURRENCY }, worker));
 clearInterval(ticker); clearInterval(saver);
 
 S.meta.lastRun = nowSec();
+// Last week is final once every log was re-read and nobody without an army is left to look at (nothing failed, nothing left in the queues).
+if (finalPending() && !fatal && !stopping && !qFinal.size && !qArmy.size && !c.finalFail && !inflight.size) {
+  S.meta.finalSeason = prev(); S.meta.finalAt = nowSec();
+  console.log(`week ${prev()} is final: ${c.armyFinal} armies found in the final sweep, ${c.armyFinalNone} players have none`);
+}
 const dropped = S.pruneWeeks(KEEP_WEEKS);
 if (dropped.length) console.log(`pruned old weeks: ${dropped.join(', ')}`);
 S.save();
