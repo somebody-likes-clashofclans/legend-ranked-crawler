@@ -1,0 +1,55 @@
+{
+  "finishedAt": "2026-12-06T17:37:19.413Z",
+  "minutes": 21.3,
+  "season": 1796014800,
+  "apiBase": "https://cocproxy.royaleapi.dev/v1",
+  "calls": 21620,
+  "errors": {
+    "players:525": 1,
+    "players:520": 2
+  },
+  "counts": {
+    "log": 0,
+    "logFinal": 0,
+    "logRefresh": 10425,
+    "profile": 682,
+    "clan": 80,
+    "fail": 0,
+    "newPlayers": 1638,
+    "newGroups": 0,
+    "newClans": 80,
+    "logMismatch": 0,
+    "armyFound": 10003,
+    "armyNone": 422,
+    "armyFinal": 0,
+    "armyFinalNone": 0,
+    "finalFail": 0,
+    "thFetched": 0,
+    "gone": 0,
+    "leagueNames": {
+      "Legend League II": 185,
+      "Legend League III": 497
+    },
+    "seedsOutsideTarget": [],
+    "clanMembersNoLeague": 0
+  },
+  "playersByLeague": {
+    "L2": 109508,
+    "L3": 416650,
+    "other": 4333605,
+    "L1": 13080
+  },
+  "totals": {
+    "players": 4872843,
+    "clans": 139862,
+    "groups": 4365,
+    "playersWithLogsThisSeason": 436430
+  },
+  "remaining": {
+    "newLogs": 0,
+    "finalLogs": 0,
+    "profiles": 0,
+    "clans": 0
+  },
+  "stoppedBecause": "error: The operation was aborted due to timeout"
+}
