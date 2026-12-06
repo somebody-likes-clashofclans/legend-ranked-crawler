@@ -11,7 +11,7 @@
 //   1 new logs for this week's groups   2 finalize last week's logs   3 profiles (finds new groups)
 //   4 clan scans (finds new players)    5 live refresh of this week's logs / old clans
 import fs from 'node:fs';
-import { env, nowSec, norm, enc, sleep, legendTier, leagueOf, readTagFile, parseTags, readJson, writeJson, paths, SEASON_SECONDS, DATA_DIR } from './lib.mjs';
+import { env, nowSec, norm, enc, sleep, legendTier, leagueOf, readTagFile, parseTags, readJson, writeJson, readGz, paths, SEASON_SECONDS, DATA_DIR } from './lib.mjs';
 import { api, apiStats, API_KEY, API_BASE } from './api.mjs';
 import { Store } from './store.mjs';
 
@@ -26,6 +26,8 @@ const BATTLE_TYPES = (env.BATTLE_TYPES || 'ranked').split(',').map(s => s.trim()
 const CRAWL_PREVIOUS = (env.CRAWL_PREVIOUS ?? '0') === '1'; // also crawl each profiled player's previous-week group (league of that group is unknown)
 const FINALIZE = (env.FINALIZE ?? '1') !== '0';             // after the week rolls over, re-read last week's logs once so they are final
 const REFRESH_HOURS = Number(env.REFRESH_HOURS ?? 2);       // re-read this week's logs when older than this (0 = never); stalest first, so the crawl keeps cycling through everyone
+const TOP_N = Number(env.TOP_N ?? 250);                      // priority refresh: the top N players per league by offense trophies and by defense trophies (0 = off)
+const TOP_REFRESH_MIN = Number(env.TOP_REFRESH_MIN ?? 10);   // ...re-read whenever their log is older than this many minutes
 const NO_GROUP_AFTER_HOURS = Number(env.NO_GROUP_AFTER_HOURS ?? 6); // a Legend II/III player with no ranked group this long into the week isn't in one: stop re-profiling them until next week
 const CLAN_TTL_HOURS = Number(env.CLAN_TTL_HOURS ?? 168);   // re-scan a clan after this long (finds newly promoted members)
 const FINAL_WINDOW_HOURS = Number(env.FINAL_WINDOW_HOURS ?? 24); // the final army sweep only runs this long after a week ended (older battle logs no longer hold that week)
@@ -49,7 +51,7 @@ const prev = () => S.meta.season - SEASON_SECONDS;
 
 // ---------- queues ----------
 class Queue { constructor() { this.a = []; this.i = 0; } push(x) { this.a.push(x); } pop() { return this.i < this.a.length ? this.a[this.i++] : undefined; } get size() { return this.a.length - this.i; } }
-const qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
+const qTop = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
 const queuedLog = new Set(), queuedProf = new Set(), queuedClan = new Set(), inflight = new Set();
 
 function needProfile(p) {
@@ -235,6 +237,7 @@ async function doLogs(job) {
   me.ok = !!own && own.aw + own.al === me.o[0] && own.dw + own.dl === me.d[0] ? 1 : 0; // log is complete when it matches the game's own win/loss totals
   if (!me.ok) c.logMismatch++;
   me.ts = nowSec();
+  p.ot = me.o[6]; p.dt = me.d[6];                // offense / defense trophies, kept on the player so the priority lists need no group files
   // town hall: free when a clan scan saw them, otherwise one profile call (it never changes in-week, so only done once per player)
   if (!p.th) {
     const pr = await api(`/players/${enc(tag)}`);
@@ -297,6 +300,8 @@ function nextTask() {
   }
   while ((j = qNew.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  if (!qTop.size && Date.now() - lastTopQ > 30_000) { lastTopQ = Date.now(); fillTop(); }
+  while ((j = qTop.pop())) { if (topDue(j) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
   for (const q of [qClan0, qClan1]) while ((j = q.pop())) { queuedClan.delete(j); const cl = S.clans[j]; if (cl && !cl.ts && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
   while ((j = qRefresh.pop())) { if (logWanted('refresh', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
@@ -306,6 +311,40 @@ function nextTask() {
   return null;
 }
 const keyOfTask = t => t.t === 'army' ? `A${t.season}|${t.tag}` : t.t === 'log' ? `L${t.season}|${t.tag}` : t.t === 'profile' ? 'P' + t.tag : 'C' + t.tag;
+
+// ---- priority lane: top TOP_N per league by offense trophies and by defense trophies, re-read every TOP_REFRESH_MIN minutes ----
+let topSet = [], topSetAt = 0, lastTopQ = 0;
+function backfillTrophies() { // one-off per week: players read before this field existed get ot / dt from their stored group file
+  let n = 0;
+  for (const g of Object.values(S.groups)) {
+    if (g.s !== cur() || !g.l) continue;
+    const gf = readGz(paths.groupFile(g.s, g.g), null); if (!gf) continue;
+    for (const [t, r] of Object.entries(gf.p || {})) { const p = S.players[t]; if (p && r.o && r.d) { p.ot = r.o[6]; p.dt = r.d[6]; n++; } }
+  }
+  console.log(`priority lists: trophies filled in for ${n} players`);
+}
+function computeTopSet() {
+  const by = { L2: [], L3: [] };
+  for (const g of Object.values(S.groups)) {
+    if (g.s !== cur() || !by[g.l]) continue;
+    for (const t of g.m) { const p = S.players[t]; if (p && p.ot !== undefined) by[g.l].push([t, g, p]); }
+  }
+  const set = new Map();
+  for (const arr of Object.values(by)) for (const f of ['ot', 'dt']) {
+    arr.sort((a, b) => b[2][f] - a[2][f]);
+    for (const [t, g] of arr.slice(0, TOP_N)) set.set(t, { kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l });
+  }
+  topSet = [...set.values()]; topSetAt = Date.now();
+}
+function fillTop() { // queue the priority players whose log is older than TOP_REFRESH_MIN, stalest first
+  if (!(TOP_N > 0)) return 0;
+  if (Date.now() - topSetAt > 5 * 60_000) computeTopSet();
+  const due = topSet.filter(j => { const lt = S.players[j.tag]?.lt?.[j.season]; return !!lt && lt < nowSec() - TOP_REFRESH_MIN * 60 && lt < j.season + SEASON_SECONDS; })
+    .sort((a, b) => S.players[a.tag].lt[a.season] - S.players[b.tag].lt[b.season]);
+  for (const j of due) qTop.push(j);
+  return due.length;
+}
+const topDue = j => { const lt = S.players[j.tag]?.lt?.[j.season]; return !!lt && lt < nowSec() - TOP_REFRESH_MIN * 60 && lt < j.season + SEASON_SECONDS; };
 
 // Everyone in this week's groups whose log is older than REFRESH_HOURS, stalest first. Called at the start of a run and again
 // whenever all other work is done, so after discovery finishes the crawl keeps cycling through every player until the time is up.
@@ -323,6 +362,7 @@ function topUpRefresh() {
 }
 
 function buildQueues() {
+  if (TOP_N > 0 && S.meta.topIdx !== cur()) { backfillTrophies(); S.meta.topIdx = cur(); }
   // players that still need a profile (seeds first)
   const tags = Object.keys(S.players);
   for (const t of tags) if (S.players[t].sd) enqueueProfile(t);
@@ -361,7 +401,10 @@ async function worker() {
   while (!stopping && !fatal && Date.now() < deadline) {
     if (LIMIT_CALLS && apiStats.calls >= LIMIT_CALLS) break;
     const t = nextTask();
-    if (!t) { if (!inflight.size) break; await sleep(150); continue; }
+    if (!t) {
+      if (!inflight.size) { if (TOP_N > 0 && topSet.length && Date.now() < deadline - 30_000) { await sleep(5000); continue; } break; } // idle, but the priority lane comes due every TOP_REFRESH_MIN minutes: wait for it until the time is up
+      await sleep(150); continue;
+    }
     const k = keyOfTask(t); inflight.add(k);
     try {
       const ok = t.t === 'army' ? await doArmy(t) : t.t === 'log' ? await doLogs(t) : t.t === 'profile' ? await doProfile(t.tag) : await doClan(t.tag);
