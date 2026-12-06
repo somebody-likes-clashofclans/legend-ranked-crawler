@@ -53,6 +53,9 @@ th,td{padding:7px 8px;text-align:right;border-bottom:1px solid var(--line);white
 th:first-child,td:first-child{text-align:left}
 th{color:var(--mute);font-weight:600;font-size:12px}
 tr:last-child td{border-bottom:0}
+td.hl{font-weight:700;color:var(--accent)}
+.cp{font:inherit;font-size:12px;border:1px solid var(--line);background:transparent;color:var(--ink);padding:2px 9px;border-radius:99px;cursor:pointer}
+.cp:hover{border-color:var(--accent);color:var(--accent)}.cp:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
 td.name{max-width:210px;overflow:hidden;text-overflow:ellipsis;text-align:left}
 td.army{max-width:260px;overflow:hidden;text-overflow:ellipsis;text-align:left;color:var(--mute)}
@@ -249,15 +252,21 @@ function renderStats(cur, sum, meta, armies, scope) {
   $('armyNote').textContent = fmt(armies.withCode) + ' players with a known army — each counted once, under the army of their newest ranked attack.';
   window.__tops = scope.tops; drawTops();
 }
-const TABS = [['attack', 'Best 3★ rate'], ['most3', 'Most 3★'], ['stars', 'Avg stars'], ['defense', 'Best defense'], ['zero', 'Most 0★ defenses'], ['trophies', 'Trophies']];
+const TABS = [['attack', 'Best 3★ rate'], ['most3', 'Most 3★'], ['stars', 'Avg stars'], ['defense', 'Best defense'], ['zero', 'Most 0★ defenses'], ['offtr', 'Most offense trophies'], ['deftr', 'Most defense trophies'], ['trophies', 'Trophies']];
 let tab = 'attack';
 function drawTops() {
   $('tabs').innerHTML = TABS.map(t => '<button type="button" data-k="' + t[0] + '" aria-pressed="' + (t[0] === tab) + '">' + t[1] + '</button>').join('');
   const L = (window.__tops && window.__tops[tab]) || [];
-  $('topTbl').innerHTML = '<tr><th>#</th><th style="text-align:left">Player</th><th style="text-align:left">Clan</th><th>TH</th><th>Lg</th><th>Attacks</th><th>3★</th><th>Def. 0★</th><th>Trophies</th><th style="text-align:left">Army</th></tr>' +
-    L.map((p, i) => '<tr><td>' + (i + 1) + '</td><td class="name" dir="auto" title="' + esc(p.tag) + '">' + esc(p.name) + '</td><td class="name" dir="auto">' + esc(p.clan || '') + '</td><td>' + p.th + '</td><td>' + esc(p.lg) + '</td><td>' + fmt(p.la) + '</td><td>' + fmt(p.s3) + '</td><td>' + fmt(p.dz) + '</td><td>' + fmt(p.tr) + '</td><td class="army">' + esc(p.army || '–') + '</td></tr>').join('');
+  $('topTbl').innerHTML = '<tr><th>#</th><th style="text-align:left">Player</th><th style="text-align:left">Clan</th><th>TH</th><th>Lg</th><th>Attacks</th><th>3★</th><th>Def. 0★</th><th>Off. +</th><th>Def. +</th><th>Trophies</th><th style="text-align:left">Army</th><th></th></tr>' +
+    L.map((p, i) => '<tr><td>' + (i + 1) + '</td><td class="name" dir="auto" title="' + esc(p.tag) + '">' + esc(p.name) + '</td><td class="name" dir="auto">' + esc(p.clan || '') + '</td><td>' + p.th + '</td><td>' + esc(p.lg) + '</td><td>' + fmt(p.la) + '</td><td>' + fmt(p.s3) + '</td><td>' + fmt(p.dz) + '</td><td class="' + (tab === 'offtr' ? 'hl' : '') + '">' + fmt(p.ot) + '</td><td class="' + (tab === 'deftr' ? 'hl' : '') + '">' + fmt(p.dt) + '</td><td>' + fmt(p.tr) + '</td><td class="army">' + esc(p.army || '–') + '</td><td><button type="button" class="cp" data-tag="' + esc(p.tag) + '" title="Copy the command, then paste it in Discord">/legendsday</button></td></tr>').join('');
 }
 $('tabs').addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) { tab = b.dataset.k; drawTops(); } });
+$('topTbl').addEventListener('click', async e => {
+  const b = e.target.closest('button.cp'); if (!b) return;
+  const txt = '/legendsday player:' + b.dataset.tag;
+  try { await navigator.clipboard.writeText(txt); b.textContent = 'Copied ✓'; } catch (_) { window.prompt('Copy this command:', txt); }
+  setTimeout(() => { b.textContent = '/legendsday'; }, 1600);
+});
 async function pollStats() {
   try {
     const cur = await getJson(RAW + '/crawl-data/stats/current.json', true);
