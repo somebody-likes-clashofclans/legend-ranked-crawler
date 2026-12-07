@@ -38,6 +38,37 @@ function wilson(k, n) { // lower bound of the 95% Wilson interval: a 3-star rate
 const r2 = v => Math.round(v * 100) / 100, r6 = v => Math.round(v * 1e6) / 1e6;
 const pct = (a, b) => (b ? +(100 * a / b).toFixed(1) : 0);
 
+// ---------- promotion / demotion cutoffs ----------
+// Every tournament group has 100 players: the top promote% go up, the bottom demote% go down (same numbers as the bot's ranked_leagues.json).
+//   promotion cutoff = trophies of the LAST promoted spot (what you need to promote)
+//   demotion cutoff  = trophies of the LAST SAFE spot (what you need to stay out of the demotion zone)
+// Only full groups with every player's trophies known are counted, so a half-crawled group can't skew the numbers.
+const ZONE_PCT = { L2: { promote: 3, demote: 15 }, L3: { promote: 5, demote: 15 } };
+const GROUP_SIZE = 100;
+const mkCutSide = () => ({ n: 0, sum: 0, min: Infinity, max: -Infinity });
+const mkCut = () => ({ groups: 0, promote: mkCutSide(), demote: mkCutSide() });
+const addCut = (s, v) => { s.n++; s.sum += v; if (v < s.min) s.min = v; if (v > s.max) s.max = v; };
+/** Adds one group's cutoffs to the league's accumulator and to the combined one. */
+function noteGroupCutoffs(cuts, g) {
+  const zone = ZONE_PCT[g.league];
+  const tr = Object.values(g.p || {}).map(r => r.tr || 0);
+  if (!zone || tr.length < GROUP_SIZE || tr.some(t => t <= 0)) return;
+  tr.sort((a, b) => b - a);
+  const spots = Math.round(zone.promote / 100 * tr.length), down = Math.round(zone.demote / 100 * tr.length);
+  for (const c of [cuts[g.league], cuts.all]) {
+    c.groups++;
+    if (spots > 0) addCut(c.promote, tr[spots - 1]);
+    if (down > 0) addCut(c.demote, tr[tr.length - down - 1]);
+  }
+}
+const finishSide = (s, extra = {}) => (s.n ? { ...extra, min: s.min, max: s.max, avg: r2(s.sum / s.n) } : null);
+function finishCuts(cuts, scope) {
+  const c = cuts[scope]; if (!c || !c.groups) return undefined;
+  const z = ZONE_PCT[scope]; // undefined for the combined scope, whose two leagues have different zone sizes
+  const spots = (pctOf) => (z ? { pct: pctOf, spots: Math.round(pctOf / 100 * GROUP_SIZE) } : {});
+  return { groups: c.groups, promote: finishSide(c.promote, spots(z?.promote)), demote: finishSide(c.demote, spots(z?.demote)) };
+}
+
 // ---------- the website's own army decoder ----------
 function loadSite(dir) {
   const names = ['armyids.js', 'army.js', 'stats.js'];
@@ -134,6 +165,7 @@ function processSeason(season, SITE) {
   fs.rmSync(out, { recursive: true, force: true });
 
   const SC = { all: mkScope(), L2: mkScope(), L3: mkScope() };
+  const CUTS = { all: mkCut(), L2: mkCut(), L3: mkCut() };
   const getTh = n => SC['th' + n] || (SC['th' + n] = mkScope());
   const rows = [], extra = new Map(), seen = new Set();
   const infoCache = new Map();
@@ -144,6 +176,7 @@ function processSeason(season, SITE) {
 
   for (const file of fs.readdirSync(dir).filter(f => f.endsWith('.json.gz'))) {
     const g = readGz(path.join(dir, file)); if (!g) continue; nGroups++;
+    noteGroupCutoffs(CUTS, g);
     for (const [tag, rec] of Object.entries(g.p)) {
       if (seen.has(tag)) continue; seen.add(tag);
       const l = rec.l || g.league || null;
@@ -220,7 +253,7 @@ function processSeason(season, SITE) {
     summary[k] = { ...G, rates: { avgStars: r2(G.st / (G.att || 1)), avg3: pct(G.s3, G.att), avgDestruction: r2(G.pct / (G.att || 1)), defAvgStars: r2(G.dst / (G.def || 1)), def3: pct(G.dstars[3], G.def), def0: pct(G.dstars[0], G.def) } };
     const L = poolFor(k);
     writeJson(path.join(out, 'scopes', `${k}.json`), {
-      schema: SCHEMA, scope: k, week, generatedAt, G: summary[k], hitrate: t.hit, leagues: [...t.leagues.values()].sort((a, b) => b.lid - a.lid),
+      schema: SCHEMA, scope: k, week, generatedAt, G: summary[k], hitrate: t.hit, cutoffs: finishCuts(CUTS, k), leagues: [...t.leagues.values()].sort((a, b) => b.lid - a.lid),
       thMix: [...t.thMix.values()].sort((a, b) => b.th - a.th).map(x => ({ ...x, share: pct(x.n, G.tracked) })), tops: L ? tops(L) : tops({}),
     });
 
