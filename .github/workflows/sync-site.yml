@@ -1,0 +1,46 @@
+name: sync-site-legend-ranked   # keeps vendor/ (the army decoder) in step with the live site; commits to main only when it changed
+on:
+  # Started by the Discord bot hourly. The cron is only the fallback for when the bot is offline.
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: bash scripts/guard.sh sync-site.yml 150
+  sync:
+    needs: guard
+    if: needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: sync-site-legend-ranked
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Refresh the army decoder from the live site (keeps the vendored copies if unreachable)
+        run: node scripts/sync-site-sources.mjs vendor
+      - name: Commit when it changed
+        run: |
+          git config user.name "crawler"; git config user.email "crawler@users.noreply.github.com"
+          git add vendor
+          if git diff --cached --quiet; then echo "vendor/ is up to date."; exit 0; fi
+          git commit -q -m "Sync army decoder from the live site"
+          git pull -q --rebase origin main
+          git push -q origin HEAD:main

@@ -49,6 +49,22 @@ State and data live on the orphan branch `crawl-data` (one commit, force-pushed,
 
 `scripts/test-local.sh` runs the whole loop against a mock API (`scripts/mock-api.mjs`) with no key needed.
 
+## GitHub Actions (all started by the Discord bot)
+
+One workflow per job. The bot starts each one with `workflow_dispatch` on its own schedule. It works out what is due from GitHub's run list, so it survives restarts and also sees runs started by hand. Each workflow also has a cron fallback that skips itself while the bot is alive.
+
+| Workflow | What it does | Bot starts it | Publishes |
+| --- | --- | --- | --- |
+| `crawl.yml` | discovery: profiles, clan scans, first logs of new groups, final sweep of a finished week (`MODE=crawl`, 25 min) | about every 45 min | `state/`, `weeks/` |
+| `refresh.yml` | re-reads this week's logs: top-250 priority lane, then stalest first (`MODE=refresh`, 10 min) | every 15 min | `state/`, `weeks/` |
+| `finalize.yml` | final sweep of the week that just ended (`MODE=finalize`); Monday 05:00 UTC for about a day, until `stats/final.json` has that week | every 15 min in that window | `state/`, `weeks/` |
+| `analyze.yml` | stats + `report.md` for this and last week | after every crawl / refresh / finalize run, and at least every 30 min | `stats/` |
+| `sync-site.yml` | refreshes `vendor/` (army decoder) from the live site; commits to `main` only when it changed | hourly | `main` |
+
+- crawl, refresh and finalize share one crawl state, so they never overlap: the bot waits for the previous one and the workflows share the concurrency group `crawl-legend-ranked` as a backstop. analyze runs alongside them.
+- Every job publishes only the folders it owns onto `crawl-data`, on top of the branch head at that moment (`scripts/data-publish.sh`, force-with-lease, retried), so a crawl and an analyze finishing together cannot overwrite each other. `scripts/data-restore.sh` refuses to start from an empty state when the branch exists but could not be downloaded.
+- A run that gets stuck can no longer sit until the job limit: every API call has a hard 30 s limit, workers still running 2 min after the budget are abandoned, and a watchdog saves and exits 5 min after the budget. Each crawl step also has its own timeout and the publish step runs regardless.
+
 ## Data layout (`data/`)
 
 ```

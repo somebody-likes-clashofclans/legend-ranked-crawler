@@ -1,0 +1,58 @@
+name: analyze-legend-ranked   # stats + report.md for this and last week, from the stored crawl data
+on:
+  # Started by the Discord bot after every crawl / refresh / finalize run and at least every 30 min. The cron is only the fallback for when the bot is offline.
+  # Runs alongside the crawl workflows: it only reads state/ and weeks/ and publishes stats/.
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: bash scripts/guard.sh analyze.yml 50
+  analyze:
+    needs: guard
+    if: needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: analyze-legend-ranked
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Restore the crawl data (branch 'crawl-data')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/data-restore.sh
+      - name: Analyze (this and last week)
+        timeout-minutes: 15
+        env:
+          DATA_DIR: data
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: node src/analyze.mjs --season recent
+      - name: Drop stats of weeks that were pruned from weeks/
+        run: |
+          for d in data/stats/*/; do
+            [ -d "$d" ] || continue
+            w=$(basename "$d")
+            [ -d "data/weeks/$w" ] || { echo "removing stats/$w (no data/weeks/$w)"; rm -rf "$d"; }
+          done
+      - name: Publish the stats (single-commit branch, history never grows)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/data-publish.sh stats

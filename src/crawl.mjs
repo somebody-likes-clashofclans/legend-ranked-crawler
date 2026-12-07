@@ -18,6 +18,13 @@ import { Store } from './store.mjs';
 if (!API_KEY) { console.error('COC_API_KEY (or COC_API_KEY_RANKED) is not set: add it as a repository secret (Settings > Secrets and variables > Actions)'); process.exit(1); }
 
 // ---------- config ----------
+// What this run does. Each GitHub workflow runs one mode:  crawl = discovery (profiles, clan scans, first logs of new groups) + the final sweep of a finished week;
+// refresh = only re-read this week's logs (priority lane, then stalest first);  finalize = only the final sweep of last week;  all = everything in one run (local use).
+const MODE = String(env.MODE || 'all').toLowerCase();
+if (!['all', 'crawl', 'refresh', 'finalize'].includes(MODE)) { console.error(`MODE must be all, crawl, refresh or finalize (got "${env.MODE}")`); process.exit(1); }
+const DO_DISCOVER = MODE === 'all' || MODE === 'crawl';
+const DO_REFRESH = MODE === 'all' || MODE === 'refresh';
+const DO_FINAL = MODE !== 'refresh';
 const MAX_MINUTES = Number(env.MAX_MINUTES) || 30;   // one run crawls for 30 minutes, then stops (the scheduler / run-loop adds the break)
 const CONCURRENCY = Number(env.CONCURRENCY) || 20;
 const TARGETS = new Set((env.TARGET_LEAGUES || 'L2,L3').split(',').map(s => s.trim().toUpperCase()).filter(Boolean));
@@ -40,6 +47,8 @@ const LIMIT_CALLS = Number(env.MAX_CALLS || 0);             // >0 = stop after N
 const S = new Store();
 const started = Date.now();
 const deadline = started + MAX_MINUTES * 60_000;
+// Last line of defence against a run that never ends (this is what used to hit the 55 min job limit): whatever is stuck, save and exit 5 min after the budget.
+setTimeout(() => { console.error('watchdog: still running 5 min past the budget - saving and exiting'); try { S.save(); } catch (e) { console.error('watchdog save failed:', e.message); } process.exit(0); }, (MAX_MINUTES + 5) * 60_000);
 let stopping = false, fatal = null;
 const c = { log: 0, logFinal: 0, logRefresh: 0, profile: 0, clan: 0, fail: 0, newPlayers: 0, newGroups: 0, newClans: 0,
             logMismatch: 0, armyFound: 0, armyNone: 0, armyFinal: 0, armyFinalNone: 0, finalFail: 0, thFetched: 0, gone: 0, leagueNames: {}, seedsOutsideTarget: [], clanMembersNoLeague: 0 };
@@ -294,20 +303,20 @@ const armySweepOpen = () => nowSec() < cur() + FINAL_WINDOW_HOURS * 3600; // cur
 const finalPending = () => !!(FINALIZE || ARMIES) && S.meta.finalSeason !== prev();
 function nextTask() {
   let j;
-  if (finalPending()) {
+  if (DO_FINAL && finalPending()) {
     while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
     while ((j = qArmy.pop())) { if (!inflight.has(`A${j.season}|${j.tag}`)) return { t: 'army', ...j }; }
   }
-  while ((j = qNew.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
-  while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
-  if (!qTop.size && Date.now() - lastTopQ > 30_000) { lastTopQ = Date.now(); fillTop(); }
+  if (DO_DISCOVER) while ((j = qNew.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  if (DO_FINAL) while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  if (DO_REFRESH && !qTop.size && Date.now() - lastTopQ > 30_000) { lastTopQ = Date.now(); fillTop(); }
   while ((j = qTop.pop())) { if (topDue(j) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
-  while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
-  for (const q of [qClan0, qClan1]) while ((j = q.pop())) { queuedClan.delete(j); const cl = S.clans[j]; if (cl && !cl.ts && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
-  while ((j = qRefresh.pop())) { if (logWanted('refresh', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
-  while ((j = qClan2.pop())) { const cl = S.clans[j]; if (cl && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
+  if (DO_DISCOVER) while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
+  if (DO_DISCOVER) for (const q of [qClan0, qClan1]) while ((j = q.pop())) { queuedClan.delete(j); const cl = S.clans[j]; if (cl && !cl.ts && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
+  if (DO_REFRESH) while ((j = qRefresh.pop())) { if (logWanted('refresh', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  if (DO_DISCOVER) while ((j = qClan2.pop())) { const cl = S.clans[j]; if (cl && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
   // nothing left but time remains: queue the next lap of refreshes (at most once a minute)
-  if (Date.now() - lastTopUp > 60_000 && Date.now() < deadline - 30_000) { lastTopUp = Date.now(); if (topUpRefresh()) return nextTask(); }
+  if (DO_REFRESH && Date.now() - lastTopUp > 60_000 && Date.now() < deadline - 30_000) { lastTopUp = Date.now(); if (topUpRefresh()) return nextTask(); }
   return null;
 }
 const keyOfTask = t => t.t === 'army' ? `A${t.season}|${t.tag}` : t.t === 'log' ? `L${t.season}|${t.tag}` : t.t === 'profile' ? 'P' + t.tag : 'C' + t.tag;
@@ -362,7 +371,7 @@ function topUpRefresh() {
 }
 
 function buildQueues() {
-  if (TOP_N > 0 && S.meta.topIdx !== cur()) { backfillTrophies(); S.meta.topIdx = cur(); }
+  if (DO_REFRESH && TOP_N > 0 && S.meta.topIdx !== cur()) { backfillTrophies(); S.meta.topIdx = cur(); }
   // players that still need a profile (seeds first)
   const tags = Object.keys(S.players);
   for (const t of tags) if (S.players[t].sd) enqueueProfile(t);
@@ -381,7 +390,7 @@ function buildQueues() {
       if (ARMIES && g.s === prev() && finalPending() && armySweepOpen() && S.players[t]?.lt?.[g.s] >= g.s + SEASON_SECONDS) qArmy.push({ season: g.s, group: g.g, tag: t, league: g.l });
     }
   }
-  topUpRefresh();
+  if (DO_REFRESH) topUpRefresh();
 }
 
 // The current ranked season id comes from the game (one profile call), not from arithmetic: only when no profile is
@@ -402,7 +411,7 @@ async function worker() {
     if (LIMIT_CALLS && apiStats.calls >= LIMIT_CALLS) break;
     const t = nextTask();
     if (!t) {
-      if (!inflight.size) { if (TOP_N > 0 && topSet.length && Date.now() < deadline - 30_000) { await sleep(5000); continue; } break; } // idle, but the priority lane comes due every TOP_REFRESH_MIN minutes: wait for it until the time is up
+      if (!inflight.size) { if (DO_REFRESH && TOP_N > 0 && topSet.length && Date.now() < deadline - 30_000) { await sleep(5000); continue; } break; } // idle, but the priority lane comes due every TOP_REFRESH_MIN minutes: wait for it until the time is up
       await sleep(150); continue;
     }
     const k = keyOfTask(t); inflight.add(k);
@@ -453,7 +462,7 @@ function runSummary() {
   const season = cur();
   const done = Object.values(S.players).filter(p => p.lt?.[season]).length;
   return {
-    finishedAt: new Date().toISOString(), minutes: +((Date.now() - started) / 60000).toFixed(1), season, apiBase: API_BASE,
+    finishedAt: new Date().toISOString(), mode: MODE, minutes: +((Date.now() - started) / 60000).toFixed(1), season, apiBase: API_BASE,
     calls: apiStats.calls, errors: apiStats.errors, counts: c, playersByLeague: byLeague,
     totals: { players: Object.keys(S.players).length, clans: Object.keys(S.clans).length, groups: Object.keys(S.groups).length, playersWithLogsThisSeason: done },
     remaining: { newLogs: qNew.size, finalLogs: qFinal.size, profiles: qProf.size, clans: qClan0.size + qClan1.size },
@@ -467,7 +476,7 @@ await loadSeeds();
 await probeSeason();
 buildQueues();
 console.log(`season ${cur()} | targets ${[...TARGETS]} | ${Object.keys(S.players).length} known players, ${Object.keys(S.clans).length} clans, ${Object.keys(S.groups).length} groups | ` +
-  `queued: logs ${qNew.size + qFinal.size}, profiles ${qProf.size}, clans ${qClan0.size + qClan1.size} | budget ${MAX_MINUTES} min @ ${env.MAX_RPS ?? 20} rps`);
+  `queued: logs ${qNew.size + qFinal.size}, profiles ${qProf.size}, clans ${qClan0.size + qClan1.size} | mode ${MODE} | budget ${MAX_MINUTES} min @ ${env.MAX_RPS ?? 20} rps`);
 
 writeProgress('crawling');
 const ticker = setInterval(() => { progress(); writeProgress('crawling'); }, 30_000);
@@ -484,7 +493,7 @@ clearInterval(ticker); clearInterval(saver);
 
 S.meta.lastRun = nowSec();
 // Last week is final once every log was re-read and nobody without an army is left to look at (nothing failed, nothing left in the queues).
-if (finalPending() && !fatal && !stopping && !qFinal.size && !qArmy.size && !c.finalFail && !inflight.size) {
+if (DO_FINAL && finalPending() && !fatal && !stopping && !qFinal.size && !qArmy.size && !c.finalFail && !inflight.size) {
   S.meta.finalSeason = prev(); S.meta.finalAt = nowSec();
   console.log(`week ${prev()} is final: ${c.armyFinal} armies found in the final sweep, ${c.armyFinalNone} players have none`);
 }

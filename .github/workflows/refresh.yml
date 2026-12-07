@@ -1,0 +1,68 @@
+name: refresh-legend-ranked   # live re-read of this week's logs: top-250 priority lane, then stalest first
+on:
+  # Started by the Discord bot (about every 15 min). The cron is only the fallback for when the bot is offline.
+  schedule:
+    - cron: '22,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Refresh time budget in minutes'
+        default: '10'
+permissions:
+  contents: write
+  actions: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: bash scripts/guard.sh refresh.yml 45
+  refresh:
+    needs: guard
+    if: needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    concurrency:
+      group: crawl-legend-ranked    # crawl, refresh and finalize all write the crawl state: one at a time
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Check the CoC API key secret exists
+        env:
+          KEY: ${{ secrets.COC_API_KEY_RANKED || secrets.COC_API_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then echo "::error::Missing secret COC_API_KEY (or COC_API_KEY_RANKED)."; exit 1; fi
+      - name: Restore previous data (branch 'crawl-data')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/data-restore.sh
+      - name: Refresh logs
+        timeout-minutes: 25
+        env:
+          MODE: refresh
+          COC_API_KEY: ${{ secrets.COC_API_KEY }}
+          COC_API_KEY_RANKED: ${{ secrets.COC_API_KEY_RANKED }}
+          COC_API_BASE: ${{ vars.COC_API_BASE || 'https://cocproxy.royaleapi.dev/v1' }}
+          LEGEND1_ROSTER_URL: ${{ vars.LEGEND1_ROSTER_URL }}
+          MAX_MINUTES: ${{ github.event.inputs.minutes || '10' }}
+          MAX_RPS: ${{ vars.MAX_RPS || '20' }}
+          KEEP_WEEKS: ${{ vars.KEEP_WEEKS || '6' }}
+          DATA_DIR: data
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: node src/crawl.mjs
+      - name: Publish the crawl state (single-commit branch, history never grows)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/data-publish.sh state weeks
