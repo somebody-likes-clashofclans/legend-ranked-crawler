@@ -472,7 +472,14 @@ console.log(`season ${cur()} | targets ${[...TARGETS]} | ${Object.keys(S.players
 writeProgress('crawling');
 const ticker = setInterval(() => { progress(); writeProgress('crawling'); }, 30_000);
 const saver = setInterval(() => { try { S.save(); } catch (e) { console.warn('autosave failed', e.message); } }, SAVE_EVERY_MIN * 60_000);
-await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+// Workers stop on their own at the deadline. If one is stuck inside a call that never returns, wait a short grace period and carry on
+// without it (its result is simply lost) instead of hanging until the job's 55 min limit cancels everything.
+const GRACE_MS = 120_000;
+let graceTimer;
+const giveUp = new Promise(resolve => { graceTimer = setTimeout(() => resolve('late'), Math.max(0, deadline + GRACE_MS - Date.now())); });
+const finished = await Promise.race([Promise.all(Array.from({ length: CONCURRENCY }, worker)).then(() => 'done'), giveUp]);
+clearTimeout(graceTimer);
+if (finished === 'late') console.warn(`${inflight.size} task(s) still running ${GRACE_MS / 1000}s after the deadline: abandoning them and saving what we have`);
 clearInterval(ticker); clearInterval(saver);
 
 S.meta.lastRun = nowSec();
@@ -494,3 +501,4 @@ if (env.GITHUB_STEP_SUMMARY) {
   fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `### Legend ranked crawl\n\n\`\`\`json\n${JSON.stringify(summary, null, 2)}\n\`\`\`\n`);
 }
 if (fatal) { console.error(fatal); process.exit(1); }
+process.exit(0); // everything is saved: don't wait for abandoned sockets or timers
