@@ -27,9 +27,10 @@ const DO_REFRESH = MODE === 'all' || MODE === 'refresh';
 const DO_FINAL = MODE !== 'refresh';
 const MAX_MINUTES = Number(env.MAX_MINUTES) || 30;   // one run crawls for 30 minutes, then stops (the scheduler / run-loop adds the break)
 const CONCURRENCY = Number(env.CONCURRENCY) || 20;
-// Which leagues are crawled and stored: 'ALL' (default, every league) or a comma list of tier codes, e.g. TARGET_LEAGUES=L1,L2,L3 or L2,L3 for the old behaviour.
+// Default: Dragon 28-30, Electro 31-33, Legend II and III. Override with TARGET_LEAGUES = 'ALL' (every league) or a comma list of tier codes, e.g. TARGET_LEAGUES=L1,L2,L3 or L2,L3 for the old behaviour.
 // Codes: L1 L2 L3 for Legend I/II/III, otherwise the league name as a slug (electro-32, dragon, ...); see leagueCode() in lib.mjs.
-const TARGET_LIST = String(env.TARGET_LEAGUES || 'ALL').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+const DEFAULT_TARGETS = 'dragon-28,dragon-29,dragon-30,electro-31,electro-32,electro-33,L2,L3';
+const TARGET_LIST = String(env.TARGET_LEAGUES || DEFAULT_TARGETS).split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 const TARGET_ALL = TARGET_LIST.includes('all');
 const TARGETS = new Set(TARGET_LIST.map(s => (/^l[123]$/.test(s) ? s.toUpperCase() : s)));
 const isTarget = t => !!t && t !== 'unranked' && t !== 'other' && (TARGET_ALL || TARGETS.has(t));
