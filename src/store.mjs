@@ -3,7 +3,7 @@ import { paths, readGz, writeGz, readJson, writeJson, readPlayers, writePlayers 
 
 // Everything the crawler remembers between runs.
 //
-//  state/players/NN.json.gz (sharded by tag hash; was one players.json.gz, which hit GitHub's 100 MB limit)   tag -> { n name, c clanTag, cn clanName, th, l league tier (L1/L2/L3/other), ln league name,
+//  state/players/NN.json.gz (sharded by tag hash; was one players.json.gz, which hit GitHub's 100 MB limit)   tag -> { n name, c clanTag, cn clanName, th, l league tier code (L1/L2/L3 = Legend I/II/III, otherwise the league name as a slug, e.g. electro-32; unranked = none), ln league name,
 //                                   cg [groupTag, season] this week's ranked group, pg [groupTag, season] last week's,
 //                                   pt profile fetched (unix s), lt { season: unix s of last log fetch }, x 1 = player gone, sd 1 = seed }
 //  state/clans.json.gz     tag -> { n name, ts last scanned, m members, lg legend members, src 'l1' | 'seed' }

@@ -27,6 +27,20 @@ export function legendTier(lg) {
   return 'other';
 }
 
+// Tier code for ANY league, so every league can be crawled and stored:
+//   Legend I/II/III -> 'L1' | 'L2' | 'L3'   (unchanged)
+//   any other named league -> its name as a slug without the word "league" ("Electro League 32" -> 'electro-32', "Dragon League" -> 'dragon')
+//   no league at all -> 'unranked' (never in a ranked group, so never crawled)
+// The full league name is still stored per player (ln), so nothing is lost if a slug ever needs to change.
+export function leagueCode(lg) {
+  if (!lg) return 'unranked';
+  const t = legendTier(lg);
+  if (t !== 'other') return t;
+  const slug = String(lg.name || '').trim().toLowerCase().replace(/\bleague\b/g, ' ').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug || 'unranked';
+}
+export const isLegendTier = t => t === 'L1' || t === 'L2' || t === 'L3';
+
 // ---------- json / gz json ----------
 export function readGz(file, fallback = null) {
   try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(file))); } catch { return fallback; }

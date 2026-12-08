@@ -24,6 +24,10 @@ const SRC = opt('src', env.SITE_DIR || 'vendor');
 const SCHEMA = 1;
 const MIN_ATK = 10, MIN_DEF = 10, TOP_N = 10, MIN_TH = 7, MAX_TH = 99;
 const MAX_GROUPS = 100, MAX_BEST_GROUPS = 40, MAX_VARIANTS = 10, STRAT_SHOW = 12, STRAT_ROWS = 10, MIN_STRAT_ATK = 10;
+// The crawler now stores every league, but the stats / dashboard stay on Legend II + III unless ANALYZE_LEAGUES says otherwise (e.g. ANALYZE_LEAGUES=L1,L2,L3, or ALL).
+// Cutoff (promote / demote) numbers exist only for the leagues listed in ZONE_PCT below.
+const ANALYZE_LIST = String(env.ANALYZE_LEAGUES || 'L2,L3').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+const analyzeLeague = l => !l || ANALYZE_LIST.includes('all') || ANALYZE_LIST.includes(String(l).toLowerCase());
 const LEAGUE_ID = { L1: 3, L2: 2, L3: 1 };           // for ordering: higher league first
 const LEAGUE_NAME = { L1: 'Legend League I', L2: 'Legend League II', L3: 'Legend League III' };
 
@@ -175,7 +179,7 @@ function processSeason(season, SITE) {
   let nGroups = 0;
 
   for (const file of fs.readdirSync(dir).filter(f => f.endsWith('.json.gz'))) {
-    const g = readGz(path.join(dir, file)); if (!g) continue; nGroups++;
+    const g = readGz(path.join(dir, file)); if (!g || !analyzeLeague(g.league)) continue; nGroups++;
     noteGroupCutoffs(CUTS, g);
     for (const [tag, rec] of Object.entries(g.p)) {
       if (seen.has(tag)) continue; seen.add(tag);
