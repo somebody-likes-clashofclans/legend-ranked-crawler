@@ -11,7 +11,7 @@
 //   1 new logs for this week's groups   2 finalize last week's logs   3 profiles (finds new groups)
 //   4 clan scans (finds new players)    5 live refresh of this week's logs / old clans
 import fs from 'node:fs';
-import { env, nowSec, norm, enc, sleep, leagueCode, isLegendTier, leagueOf, readTagFile, parseTags, readJson, writeJson, readGz, paths, SEASON_SECONDS, DATA_DIR } from './lib.mjs';
+import { env, nowSec, norm, enc, sleep, leagueCode, isLegendTier, DEFAULT_LEAGUES, leagueOf, readTagFile, parseTags, readJson, writeJson, readGz, paths, SEASON_SECONDS, DATA_DIR } from './lib.mjs';
 import { api, apiStats, API_KEY, API_BASE } from './api.mjs';
 import { Store } from './store.mjs';
 
@@ -29,8 +29,7 @@ const MAX_MINUTES = Number(env.MAX_MINUTES) || 30;   // one run crawls for 30 mi
 const CONCURRENCY = Number(env.CONCURRENCY) || 20;
 // Default: Dragon 28-30, Electro 31-33, Legend II and III. Override with TARGET_LEAGUES = 'ALL' (every league) or a comma list of tier codes, e.g. TARGET_LEAGUES=L1,L2,L3 or L2,L3 for the old behaviour.
 // Codes: L1 L2 L3 for Legend I/II/III, otherwise the league name as a slug (electro-32, dragon, ...); see leagueCode() in lib.mjs.
-const DEFAULT_TARGETS = 'dragon-28,dragon-29,dragon-30,electro-31,electro-32,electro-33,L2,L3';
-const TARGET_LIST = String(env.TARGET_LEAGUES || DEFAULT_TARGETS).split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+const TARGET_LIST = String(env.TARGET_LEAGUES || DEFAULT_LEAGUES).split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 const TARGET_ALL = TARGET_LIST.includes('all');
 const TARGETS = new Set(TARGET_LIST.map(s => (/^l[123]$/.test(s) ? s.toUpperCase() : s)));
 const isTarget = t => !!t && t !== 'unranked' && t !== 'other' && (TARGET_ALL || TARGETS.has(t));

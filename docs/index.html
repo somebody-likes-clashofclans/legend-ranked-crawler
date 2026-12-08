@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Legend ranked crawler · live</title>
+<title>Ranked crawler · live</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%93%A1%3C/text%3E%3C/svg%3E">
 <style>
 :root{
@@ -75,7 +75,7 @@ footer{margin-top:30px;color:var(--mute);font-size:12.5px;text-align:center}
 <div class="wrap">
 <header>
   <div>
-    <h1>📡 Legend II &amp; III ranked crawler</h1>
+    <h1>📡 Ranked league crawler</h1>
     <div class="sub" id="week">Loading…</div>
   </div>
   <div class="sub"><span id="clock"></span> · <a href="https://github.com/somebody-likes-clashofclans/legend-ranked-crawler/actions/workflows/crawl.yml">Actions</a> · <a href="https://github.com/somebody-likes-clashofclans/legend-ranked-crawler">Repo</a></div>
@@ -140,6 +140,10 @@ footer{margin-top:30px;color:var(--mute);font-size:12.5px;text-align:center}
 const REPO = 'somebody-likes-clashofclans/legend-ranked-crawler';
 const RAW = 'https://raw.githubusercontent.com/' + REPO;
 const SLOT_MIN = 15;                           // the bot tries to start a run on every quarter hour (a slot is skipped while a run is still going)
+// league codes from the crawler: L1/L2/L3 = Legend I/II/III, otherwise the league name as a slug ('electro-33', 'dragon-28')
+const capW = s => s.replace(/\b\w/g, c => c.toUpperCase());
+const leagueLabel = c => !c ? '–' : c === 'L1' ? 'Legend I' : c === 'L2' ? 'Legend II' : c === 'L3' ? 'Legend III' : /^(.*)-(\d+)$/.test(c) ? c.replace(/^(.*)-(\d+)$/, (_, n, k) => capW(n.replace(/-/g, ' ')) + ' ' + k) : capW(c.replace(/-/g, ' '));
+const leagueOrder = c => ({ L1: 103, L2: 102, L3: 101 })[c] || +((/(\d+)$/.exec(c || '') || [])[1]) || 0;
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = n => n == null || isNaN(n) ? '–' : Number(n).toLocaleString('en-US');
@@ -202,7 +206,10 @@ function renderLive() {
   $('covBar').style.width = (cov * 100).toFixed(1) + '%';
   $('covN').textContent = fmt(t.playersWithLogsThisWeek); $('covOf').textContent = fmt(t.weekPlayersInGroups); $('covPct').textContent = pc(t.playersWithLogsThisWeek, t.weekPlayersInGroups);
   const L = P.playersByLeague || {}, tot = Object.values(L).reduce((a, b) => a + b, 0) || 1;
-  const parts = [['L2', 'Legend II', 'var(--accent)'], ['L3', 'Legend III', 'var(--accent2)'], ['L1', 'Legend I', 'var(--good)'], ['other', 'other', 'var(--mute)']].filter(x => L[x[0]]);
+  L.other = (L.other || 0) + (L.unknown || 0) + (L.unranked || 0);
+  const lgFixed = { L1: 'var(--good)', L2: 'var(--accent)', L3: 'var(--accent2)' };
+  const parts = Object.keys(L).filter(k => !['other', 'unknown', 'unranked'].includes(k)).sort((a, b) => leagueOrder(b) - leagueOrder(a))
+    .map((k, i) => [k, leagueLabel(k), lgFixed[k] || 'hsl(' + ((i * 53 + 20) % 360) + ' 60% 55%)']).concat([['other', 'other / unranked', 'var(--mute)']]).filter(x => L[x[0]]);
   $('leagueBar').innerHTML = parts.map(x => '<i style="width:' + (100 * L[x[0]] / tot).toFixed(2) + '%;background:' + x[2] + '" title="' + x[1] + '"></i>').join('');
   $('leagueRow').innerHTML = parts.map(x => '<span><span style="color:' + x[2] + '">●</span> ' + x[1] + ' <b>' + fmt(L[x[0]]) + '</b></span>').join('');
   $('cps').textContent = fix(P.callsPerSec, 1); $('callsTot').textContent = fmt(P.calls);
@@ -239,8 +246,8 @@ function renderStats(cur, sum, meta, armies, scope) {
     kpi(fix(rt.avgDestruction, 1) + '%', 'average destruction', ''),
     kpi(fix(rt.def3, 1) + '%', '3★ conceded', fix(rt.def0, 1) + '% defenses with 0★')
   ].join('');
-  const rows = ['all', 'L2', 'L3'].filter(k => sum.scopes[k]).map(k => { const s = sum.scopes[k], r = s.rates;
-    return '<tr><td>' + (k === 'all' ? 'Both' : k === 'L2' ? 'Legend II' : 'Legend III') + '</td><td>' + fmt(s.tracked) + '</td><td>' + fmt(s.att) + '</td><td>' + fix(r.avg3, 1) + '%</td><td>' + fix(r.avgStars, 2) + '</td><td>' + fix(r.avgDestruction, 1) + '%</td></tr>'; }).join('');
+  const rows = ['all'].concat(Object.keys(sum.scopes).filter(k => k !== 'all' && !/^th\d+$/.test(k)).sort((a, b) => leagueOrder(b) - leagueOrder(a))).map(k => { const s = sum.scopes[k], r = s.rates;
+    return '<tr><td>' + (k === 'all' ? 'All' : leagueLabel(k)) + '</td><td>' + fmt(s.tracked) + '</td><td>' + fmt(s.att) + '</td><td>' + fix(r.avg3, 1) + '%</td><td>' + fix(r.avgStars, 2) + '</td><td>' + fix(r.avgDestruction, 1) + '%</td></tr>'; }).join('');
   $('leagueTbl').innerHTML = '<tr><th>League</th><th>Players</th><th>Attacks</th><th>3★</th><th>Stars</th><th>Destr.</th></tr>' + rows;
   const tot = A.astars.reduce((a, b) => a + b, 0) || 1, col = ['var(--bad)', 'var(--warn)', 'var(--accent2)', 'var(--good)'];
   $('starDist').innerHTML = bars([3, 2, 1, 0].map(i => [i + '★', 100 * A.astars[i] / tot, pc(A.astars[i], tot), col[i]]));
@@ -258,7 +265,7 @@ function drawTops() {
   $('tabs').innerHTML = TABS.map(t => '<button type="button" data-k="' + t[0] + '" aria-pressed="' + (t[0] === tab) + '">' + t[1] + '</button>').join('');
   const L = (window.__tops && window.__tops[tab]) || [];
   $('topTbl').innerHTML = '<tr><th>#</th><th style="text-align:left">Player</th><th style="text-align:left">Clan</th><th>TH</th><th>Lg</th><th>Attacks</th><th>3★</th><th>Def. 0★</th><th>Off. +</th><th>Def. +</th><th>Trophies</th><th style="text-align:left">Army</th><th></th></tr>' +
-    L.map((p, i) => '<tr><td>' + (i + 1) + '</td><td class="name" dir="auto" title="' + esc(p.tag) + '">' + esc(p.name) + '</td><td class="name" dir="auto">' + esc(p.clan || '') + '</td><td>' + p.th + '</td><td>' + esc(p.lg) + '</td><td>' + fmt(p.la) + '</td><td>' + fmt(p.s3) + '</td><td>' + fmt(p.dz) + '</td><td class="' + (tab === 'offtr' ? 'hl' : '') + '">' + fmt(p.ot) + '</td><td class="' + (tab === 'deftr' ? 'hl' : '') + '">' + fmt(p.dt) + '</td><td>' + fmt(p.tr) + '</td><td class="army">' + esc(p.army || '–') + '</td><td><button type="button" class="cp" data-tag="' + esc(p.tag) + '" title="Copy the command, then paste it in Discord">/legendsday</button></td></tr>').join('');
+    L.map((p, i) => '<tr><td>' + (i + 1) + '</td><td class="name" dir="auto" title="' + esc(p.tag) + '">' + esc(p.name) + '</td><td class="name" dir="auto">' + esc(p.clan || '') + '</td><td>' + p.th + '</td><td>' + esc(leagueLabel(p.lg)) + '</td><td>' + fmt(p.la) + '</td><td>' + fmt(p.s3) + '</td><td>' + fmt(p.dz) + '</td><td class="' + (tab === 'offtr' ? 'hl' : '') + '">' + fmt(p.ot) + '</td><td class="' + (tab === 'deftr' ? 'hl' : '') + '">' + fmt(p.dt) + '</td><td>' + fmt(p.tr) + '</td><td class="army">' + esc(p.army || '–') + '</td><td><button type="button" class="cp" data-tag="' + esc(p.tag) + '" title="Copy the command, then paste it in Discord">/legendsday</button></td></tr>').join('');
 }
 $('tabs').addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) { tab = b.dataset.k; drawTops(); } });
 $('topTbl').addEventListener('click', async e => {

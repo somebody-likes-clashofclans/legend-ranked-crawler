@@ -39,6 +39,8 @@ export function leagueCode(lg) {
   const slug = String(lg.name || '').trim().toLowerCase().replace(/\bleague\b/g, ' ').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   return slug || 'unranked';
 }
+// The leagues crawled / analyzed by default: Dragon 28-30, Electro 31-33, Legend II and III. TARGET_LEAGUES / ANALYZE_LEAGUES override it ('ALL' = every league).
+export const DEFAULT_LEAGUES = 'dragon-28,dragon-29,dragon-30,electro-31,electro-32,electro-33,L2,L3';
 export const isLegendTier = t => t === 'L1' || t === 'L2' || t === 'L3';
 
 // ---------- json / gz json ----------

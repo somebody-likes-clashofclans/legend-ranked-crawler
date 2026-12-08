@@ -3,7 +3,7 @@
 //   data/stats/<season>/
 //     report.md                 readable summary: star split, town hall mix, top offense / defense, armies, heroes, strategies ...
 //     meta.json, summary.json   definitions + the G totals of every scope
-//     scopes/<scope>.json       G totals, leagues, town hall mix, top-10 lists          (scope = all | L2 | L3 | th<N>)
+//     scopes/<scope>.json       G totals, leagues, town hall mix, top-10 lists          (scope = all | <league code, e.g. L2 / electro-33> | th<N>)
 //     armies/<scope>.json       army groups (+ variants), heroes + equipment, openers, strategies (+ top performers), Dragon Duke,
 //                               siege, troop / spell / pet / equipment usage
 //     players/<xx>.json.gz      one file per last two characters of the tag: full record + ranks (all / town hall / league)
@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
-import { env, DATA_DIR, paths, readGz, writeJson, writeGz, iso, SEASON_SECONDS } from './lib.mjs';
+import { env, DEFAULT_LEAGUES, DATA_DIR, paths, readGz, writeJson, writeGz, iso, SEASON_SECONDS } from './lib.mjs';
 import { CLASSIFIER_PATCH } from './classifier-patch.mjs';
 
 const args = process.argv.slice(2);
@@ -24,12 +24,15 @@ const SRC = opt('src', env.SITE_DIR || 'vendor');
 const SCHEMA = 1;
 const MIN_ATK = 10, MIN_DEF = 10, TOP_N = 10, MIN_TH = 7, MAX_TH = 99;
 const MAX_GROUPS = 100, MAX_BEST_GROUPS = 40, MAX_VARIANTS = 10, STRAT_SHOW = 12, STRAT_ROWS = 10, MIN_STRAT_ATK = 10;
-// The crawler now stores every league, but the stats / dashboard stay on Legend II + III unless ANALYZE_LEAGUES says otherwise (e.g. ANALYZE_LEAGUES=L1,L2,L3, or ALL).
+// Stats / dashboard cover the same leagues the crawler targets by default (Dragon 28-30, Electro 31-33, Legend II/III); ANALYZE_LEAGUES overrides it (e.g. L1,L2,L3 or ALL).
 // Cutoff (promote / demote) numbers exist only for the leagues listed in ZONE_PCT below.
-const ANALYZE_LIST = String(env.ANALYZE_LEAGUES || 'L2,L3').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+const ANALYZE_LIST = String(env.ANALYZE_LEAGUES || DEFAULT_LEAGUES).split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 const analyzeLeague = l => !l || ANALYZE_LIST.includes('all') || ANALYZE_LIST.includes(String(l).toLowerCase());
-const LEAGUE_ID = { L1: 3, L2: 2, L3: 1 };           // for ordering: higher league first
-const LEAGUE_NAME = { L1: 'Legend League I', L2: 'Legend League II', L3: 'Legend League III' };
+// Ordering (higher league first) and display name for any league code: Legend I/II/III (L1-L3) sit above every numbered league ('electro-33' = 33, 'dragon-28' = 28).
+const cap = s => s.replace(/\b\w/g, c => c.toUpperCase());
+const leagueId = c => ({ L1: 103, L2: 102, L3: 101 })[c] || +((/(\d+)$/.exec(c || '') || [])[1]) || 0;
+const leagueName = c => (!c ? null : c === 'L1' ? 'Legend League I' : c === 'L2' ? 'Legend League II' : c === 'L3' ? 'Legend League III' : /^(.*)-(\d+)$/.test(c) ? c.replace(/^(.*)-(\d+)$/, (_, n, k) => cap(n.replace(/-/g, ' ')) + ' League ' + k) : cap(c.replace(/-/g, ' ')) + ' League');
+const isLeagueScope = k => k !== 'all' && !/^th\d+$/.test(k);
 
 // ---------- helpers ----------
 const sha1 = b => crypto.createHash('sha1').update(b).digest('hex');
@@ -168,7 +171,7 @@ function processSeason(season, SITE) {
   const out = path.join(DATA_DIR, 'stats', String(season));
   fs.rmSync(out, { recursive: true, force: true });
 
-  const SC = { all: mkScope(), L2: mkScope(), L3: mkScope() };
+  const SC = { all: mkScope() };   // league scopes (L2, electro-33, ...) are added as leagues turn up in the data
   const CUTS = { all: mkCut(), L2: mkCut(), L3: mkCut() };
   const getTh = n => SC['th' + n] || (SC['th' + n] = mkScope());
   const rows = [], extra = new Map(), seen = new Set();
@@ -185,10 +188,10 @@ function processSeason(season, SITE) {
       if (seen.has(tag)) continue; seen.add(tag);
       const l = rec.l || g.league || null;
       const th = rec.th || 0;
-      const targets = [SC.all]; if (l && SC[l]) targets.push(SC[l]); if (th >= MIN_TH) targets.push(getTh(th));
+      const targets = [SC.all]; if (l) targets.push(SC[l] ||= mkScope()); if (th >= MIN_TH) targets.push(getTh(th));
       const o = rec.o || [0, 0, 0, 0, 0, 0, 0], d = rec.d || [0, 0, 0, 0, 0, 0, 0];
       const row = {
-        tag, name: cleanName(rec.n, tag), th, l, lid: LEAGUE_ID[l] || 0, ln: LEAGUE_NAME[l] || null, cn: rec.cn || null, clan: rec.c || null, hasLg: !!l, tr: rec.tr || 0, rank: rec.r || 0,
+        tag, name: cleanName(rec.n, tag), th, l, lid: leagueId(l), ln: leagueName(l), cn: rec.cn || null, clan: rec.c || null, hasLg: !!l, tr: rec.tr || 0, rank: rec.r || 0,
         na: (rec.aw || 0) + (rec.al || 0), nd: (rec.dw || 0) + (rec.dl || 0),
         la: o[0], ld: d[0], s3: o[1], st: 3 * o[1] + 2 * o[2] + o[3], pct: o[5], ot: o[6],
         dst: 3 * d[1] + 2 * d[2] + d[3], d3: d[1], dz: d[4], dpct: d[5], dt: d[6], ah: [o[4], o[3], o[2], o[1]], dh: [d[4], d[3], d[2], d[1]], ok: rec.ok ? 1 : 0, logged: !!rec.o,
@@ -205,7 +208,7 @@ function processSeason(season, SITE) {
           G.complete += row.ok; if (row.la || row.ld) G.players++; if (row.na >= MIN_ATK) G.active++;
           tm.la += row.la; tm.st += row.st; tm.s3 += row.s3; tm.pct += row.pct; tm.ot += row.ot; tm.ld += row.ld; tm.dst += row.dst; tm.dt += row.dt;
         }
-        if (l) { const e = t.leagues.get(l) || t.leagues.set(l, { league: l, name: LEAGUE_NAME[l], lid: LEAGUE_ID[l], n: 0 }).get(l); e.n++; }
+        if (l) { const e = t.leagues.get(l) || t.leagues.set(l, { league: l, name: leagueName(l), lid: leagueId(l), n: 0 }).get(l); e.n++; }
       }
 
       // ----- army: each player has ONE current army; their whole-week offense is attributed to it -----
@@ -244,7 +247,7 @@ function processSeason(season, SITE) {
   const allPool = rankPools(rows, () => 'all');
   const thPool = rankPools(rows, r => (r.th >= MIN_TH ? r.th : null));
   const lgPool = rankPools(rows, r => r.l || null);
-  const poolFor = k => (k === 'all' ? allPool.lists.get('all') : /^L\d$/.test(k) ? lgPool.lists.get(k) : thPool.lists.get(+k.slice(2)));
+  const poolFor = k => (k === 'all' ? allPool.lists.get('all') : isLeagueScope(k) ? lgPool.lists.get(k) : thPool.lists.get(+k.slice(2)));
 
   const generatedAt = new Date().toISOString();
   const week = { season, start: season, end: season + SEASON_SECONDS, startIso: iso(season) };
@@ -324,18 +327,19 @@ function report(season, SC, summary, rows, SITE, idName, generatedAt, poolFor) {
   const table = (head, body) => md.push(`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`, ...body.map(r => `| ${r.join(' | ')} |`), '');
   md.push(`# Legend ranked week ${iso(season).slice(0, 10)}${isFinal(season) ? ' (FINAL)' : ''}`, '', `Generated ${generatedAt}.${isFinal(season) ? ' This week is final: every log was re-read after it ended and everyone without an army got a last look.' : ''} ${rows.length.toLocaleString()} players. Season id \`${season}\`.`, '');
 
+  const leagueScopes = Object.keys(SC).filter(isLeagueScope).sort((a, b) => leagueId(b) - leagueId(a)), lgScopes = ['all', ...leagueScopes];
   md.push('## Attack and defense results', '');
   table(['Scope', 'Players', 'Attacks', 'Avg ★', '3★', '2★', '1★', '0★', 'Avg destr.', 'Avg offense trophies/player'],
-    ['all', 'L2', 'L3'].filter(k => summary[k]).map(k => { const G = summary[k], a = G.astars; return [k, G.tracked, G.att, r2(G.st / (G.att || 1)), pct(a[3], G.att) + '%', pct(a[2], G.att) + '%', pct(a[1], G.att) + '%', pct(a[0], G.att) + '%', r2(G.pct / (G.att || 1)) + '%', r2(G.ot / (G.players || 1))]; }));
+    lgScopes.filter(k => summary[k]).map(k => { const G = summary[k], a = G.astars; return [k, G.tracked, G.att, r2(G.st / (G.att || 1)), pct(a[3], G.att) + '%', pct(a[2], G.att) + '%', pct(a[1], G.att) + '%', pct(a[0], G.att) + '%', r2(G.pct / (G.att || 1)) + '%', r2(G.ot / (G.players || 1))]; }));
   table(['Scope', 'Defenses', 'Avg ★ conceded', '3★ conceded', '2★', '1★', '0★ (held)', 'Avg destr. conceded', 'Avg defense trophies/player'],
-    ['all', 'L2', 'L3'].filter(k => summary[k]).map(k => { const G = summary[k], a = G.dstars; return [k, G.def, r2(G.dst / (G.def || 1)), pct(a[3], G.def) + '%', pct(a[2], G.def) + '%', pct(a[1], G.def) + '%', pct(a[0], G.def) + '%', r2(G.dpct / (G.def || 1)) + '%', r2(G.dt / (G.players || 1))]; }));
+    lgScopes.filter(k => summary[k]).map(k => { const G = summary[k], a = G.dstars; return [k, G.def, r2(G.dst / (G.def || 1)), pct(a[3], G.def) + '%', pct(a[2], G.def) + '%', pct(a[1], G.def) + '%', pct(a[0], G.def) + '%', r2(G.dpct / (G.def || 1)) + '%', r2(G.dt / (G.players || 1))]; }));
 
   md.push('## Town hall composition', '');
   const ths = [...new Set(rows.map(r => r.th))].sort((a, b) => b - a);
-  table(['Town hall', 'All', 'Share', 'L2', 'L3', 'Avg ★', '3★ rate', 'Avg offense trophies', 'Avg stars conceded'],
+  table(['Town hall', 'All', 'Share', ...leagueScopes, 'Avg ★', '3★ rate', 'Avg offense trophies', 'Avg stars conceded'],
     ths.map(th => {
       const g = k => SC[k]?.thMix.get(th); const a = g('all');
-      return [th || '?', a.n, pct(a.n, summary.all.tracked) + '%', g('L2')?.n || 0, g('L3')?.n || 0, r2(a.st / (a.la || 1)), pct(a.s3, a.la) + '%', r2(a.ot / (a.n || 1)), r2(a.dst / (a.ld || 1))];
+      return [th || '?', a.n, pct(a.n, summary.all.tracked) + '%', ...leagueScopes.map(k => g(k)?.n || 0), r2(a.st / (a.la || 1)), pct(a.s3, a.la) + '%', r2(a.ot / (a.n || 1)), r2(a.dst / (a.ld || 1))];
     }));
 
   const L = poolFor('all'); const T = tops(L || {});
@@ -367,7 +371,7 @@ function report(season, SC, summary, rows, SITE, idName, generatedAt, poolFor) {
   md.push('### Equipment', ''); table(['Equipment', 'Players', 'Share', 'Avg ★', '3★ rate'], cmp(t.comp.equip, k => k));
   md.push('### Siege machines', ''); table(['Siege', 'Players', 'Share', 'Avg ★', '3★ rate'], [...cmp(t.siege, id => idName('siege', id)), ['No siege', t.noSiege.p, pct(t.noSiege.p, t.withCode) + '%', r2(t.noSiege.st / (t.noSiege.n || 1)), pct(t.noSiege.s3, t.noSiege.n) + '%']]);
   md.push('### Dragon Duke', ''); table(['', 'Players', 'Avg ★', '3★ rate'], [['With Dragon Duke', t.duke[1].p, r2(t.duke[1].st / (t.duke[1].n || 1)), pct(t.duke[1].s3, t.duke[1].n) + '%'], ['Without', t.duke[0].p, r2(t.duke[0].st / (t.duke[0].n || 1)), pct(t.duke[0].s3, t.duke[0].n) + '%']]);
-  md.push('Per-league and per-town-hall versions of everything above are in `scopes/` and `armies/` (`L2`, `L3`, `th<N>`).', '');
+  md.push('Per-league and per-town-hall versions of everything above are in `scopes/` and `armies/` (one per league, e.g. `L2`, `electro-33`, and `th<N>`).', '');
   return md.join('\n');
 }
 

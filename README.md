@@ -1,6 +1,6 @@
 # legend-ranked-crawler
 
-Crawls **Legend League II and III** ranked groups from the Clash of Clans API and stores, for every player it can find,
+Crawls the ranked groups of **Dragon 28 - Electro 33 and Legend League II / III** (configurable, any league can be added: see `TARGET_LEAGUES`) from the Clash of Clans API and stores, for every player it can find,
 a compact record: **offensive performance, defensive performance, current army and town hall level**.
 
 ## How it finds players
@@ -17,7 +17,7 @@ seeds (players + Legend I clans)
 * Opponents are always inside the same group (verified on the sample in `docs/`), so groups are the unit of storage.
 * Work is picked by priority so every call is as productive as possible: **new logs for this week's groups → finalize last week's logs → profiles (find new groups) → clan scans (find new players) → live refresh**.
 * A profile call is only spent on a player who is **not already in a known group** this week, so profile calls ≈ number of groups, not number of players.
-* Legend I players are never crawled; their clans are scanned (clan-mates are often Legend II/III).
+* Only the target leagues are crawled (default: Dragon 28-30, Electro 31-33, Legend II, Legend III); players in other leagues are only noted, and their clans are scanned (clan-mates are often in a target league).
 
 ## Seeding
 
@@ -134,7 +134,8 @@ The hourly runs continue the sweep until it is complete, so a big week simply fi
 | `MAX_RPS` / `CONCURRENCY` | 20 / 20 | request rate / parallel workers (`MAX_RPS=0` = unthrottled) |
 | `MAX_MINUTES` | 30 | time budget of one run |
 | `RUN_MINUTES` / `BREAK_MINUTES` | 30 / 30 | used by `npm run loop` |
-| `TARGET_LEAGUES` | `L2,L3` | which Legend tiers to crawl (`L1` allowed) |
+| `TARGET_LEAGUES` | `dragon-28,dragon-29,dragon-30,electro-31,electro-32,electro-33,L2,L3` | which leagues to crawl: `L1`/`L2`/`L3` = Legend I/II/III, otherwise the league name as a slug (`electro-33`, `dragon-28`), or `ALL` |
+| `ANALYZE_LEAGUES` | same as `TARGET_LEAGUES` | which leagues the stats and dashboard include (`ALL` allowed) |
 | `ARMIES` | 1 | read each player's battle log for their current army |
 | `REFRESH_HOURS` | 24 | re-read this week's logs when older (0 = never) |
 | `CLAN_TTL_HOURS` | 168 | re-scan clans after this long |
