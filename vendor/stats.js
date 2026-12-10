@@ -353,8 +353,8 @@ function deduceStrategyName(army, townHall) {
 // Builds the army object deduceStrategyName expects (main troops, Clan Castle troops, siege, spells, heroes with pet + 2 equipment).
 function warArmyOf(code, heroes) {
   const nameOf = (id) => (ARMY_IDS.troop[id] || ARMY_IDS.siege[id] || [])[0];
-  const merged = (sec, nm) => { const m = new Map(); for (const [id, n] of armyCounts(sec)) m.set(id, (m.get(id) || 0) + n); return [...m].map(([id, count]) => ({ id, name: nm(id), count })).filter((x) => x.name); };
-  const units = (sec) => merged(sec, nameOf), spl = (sec) => merged(sec, (id) => { const n = (ARMY_IDS.spell[id] || [])[0]; return n && String(n).replace(/ Spell$/, ''); });
+  const merged = (sec, nm, ex) => { const m = new Map(); for (const [id, n] of (ex ? expandSquads(armyCounts(sec)) : armyCounts(sec))) m.set(id, (m.get(id) || 0) + n); return [...m].map(([id, count]) => ({ id, name: nm(id), count })).filter((x) => x.name); };
+  const units = (sec) => merged(sec, nameOf, true), spl = (sec) => merged(sec, (id) => { const n = (ARMY_IDS.spell[id] || [])[0]; return n && String(n).replace(/ Spell$/, ''); });
   const main = units(secOf(code, /u([\dx-]*)/)), cc = units(secLetter(code, CC_UNITS)), isSg = (x) => isSiegeId(x.id);
   return { troops: main.filter((x) => !isSg(x)), ccTroops: cc.filter((x) => !isSg(x)), siege: main.filter(isSg),
     spells: spl(secOf(code, /s([\dx-]*)/)), ccSpells: spl(secLetter(code, CC_SPELLS)),
@@ -391,7 +391,7 @@ function tallySquadStats(t, inf, code, w, st, s3) {
 // ---- icons: main troops of an army, key parts of an opener ----
 const SUPPORT_TROOPS = new Set(['Healer', 'Baby Dragon', 'Drop Ship']);
 function mainTroops(code, max = 4) { // [[id, count], ...] biggest housing share first, support troops and tiny shares left out
-  const cnt = new Map(); for (const [id, n] of armyCounts(secOf(code, /u([\dx-]*)/))) if (!isSiegeId(id)) cnt.set(id, (cnt.get(id) || 0) + n);
+  const cnt = new Map(); for (const [id, n] of expandSquads(armyCounts(secOf(code, /u([\dx-]*)/)))) if (!isSiegeId(id)) cnt.set(id, (cnt.get(id) || 0) + n);
   const sp = (id) => (TROOP_HOUSING[(ARMY_IDS.troop[id] || [])[0]] ?? 1) * cnt.get(id);
   let total = 0; for (const id of cnt.keys()) total += sp(id);
   const ids = [...cnt.keys()].sort((a, b) => sp(b) - sp(a)), real = ids.filter((id) => !SUPPORT_TROOPS.has((ARMY_IDS.troop[id] || [])[0]) && sp(id) >= 0.1 * total);
@@ -506,6 +506,22 @@ function openerHTML(t, base) {
 
 // Attacks whose army link contains the Dragon Duke hero. Matches any text of the decoded hero (name / icon path).
 const DUKE_RE = /duke/i;
+// ---- LaLo family fix: a balloon-heavy army is ONE family, however the classifier happened to name its core ----
+// Keep in sync with installStrategyLabeler (site-compute/precompute-site-stats.mjs) so the name and the grouping never disagree.
+const LALO_MIN_BALLOONS = 15;
+function armyGroupOf(code, cls) {
+  try {
+    let balloons = 0;
+    for (const [id, n] of expandSquads(armyCounts(secOf(code, /u([\dx-]*)/)))) {
+      if (isSiegeId(id)) continue;
+      const nm = (ARMY_IDS.troop[id] || [])[0];
+      if (nm === 'Balloon' || nm === 'Rocket Balloon') balloons += n;
+    }
+    const raw = (cls && cls.strategy) || '';
+    if (balloons >= LALO_MIN_BALLOONS && !(raw.includes('Super Minion') && raw.includes('Rocket Balloons'))) return 'family:lalo';
+  } catch { /* fall through to the classifier's family */ }
+  return armyFamilyKey(cls && cls.core);
+}
 function infoOf(code) {
   let c = infoCache.get(code); if (c) return c;
   const u = armyIds(secOf(code, /u([\dx-]*)/)), s = armyIds(secOf(code, /s([\dx-]*)/)), pets = new Set(), eq = new Set();
@@ -519,7 +535,7 @@ function infoOf(code) {
     heroes.push({ name: hn, pet: hh.pet ? hh.pet.name : null, equip: (hh.equip || []).map((e) => e.name) });
   }
   const cls = classifyArmy(code, heroes);
-  c = { u, s, pets: [...pets], eq: [...eq], key: similarKey(code), group: armyFamilyKey(cls.core), siege: siegeOf(code), duke, heroes, cls };
+  c = { u, s, pets: [...pets], eq: [...eq], key: similarKey(code), group: armyGroupOf(code, cls), siege: siegeOf(code), duke, heroes, cls };
   infoCache.set(code, c); return c;
 }
 

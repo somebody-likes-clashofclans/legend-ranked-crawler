@@ -97,3 +97,39 @@ function initArmyUI() {
   }, true);
 }
 initArmyUI();
+
+// ---- Squads (TH8-19 update): one troop slot holding a fixed bundle of troops ----
+// Share codes list them as ordinary "{count}x{id}" pairs with ids 195-206. For classification, housing space and icons they
+// are expanded into the troops they contain: 5 Balloon Squads = 5 x 4 = 20 Balloons. (The Squad stats panel still uses the raw squad ids.)
+const SQUAD_PARTS = {
+  195: [['Barbarian', 15], ['Archer', 15]],      // Barch Squad
+  196: [['Giant', 3], ['Wizard', 5]],            // Giant Wizard Squad
+  197: [['Wall Breaker', 5]],                    // Wall Breaker Squad
+  198: [['Minion', 8]],                          // Minion Squad
+  199: [['Balloon', 4]],                         // Balloon Squad
+  200: [['Golem', 1], ['Witch', 4]],             // Golem Witch Squad
+  201: [['Hog Rider', 12]],                      // Hog Rider Squad
+  202: [['Miner', 10]],                          // Miner Squad
+  203: [['Balloon', 1], ['Healer', 5]],          // Healer Squad
+  204: [['P.E.K.K.A', 1], ['Electro Titan', 1]], // P.E.K.K.A Titan Squad
+  205: [['Dragon', 2], ['Dragon Rider', 2]],     // Dragons Squad
+  206: [['Baby Dragon', 3]],                     // Baby Dragon Squad
+};
+let squadTroopIds = null; // troop name -> id (lowest id wins, e.g. Minion = 10 not 104), built on first use
+function squadTroopId(name) {
+  if (!squadTroopIds) {
+    squadTroopIds = new Map();
+    for (const [id, e] of Object.entries(ARMY_IDS.troop)) if (!SQUAD_PARTS[id] && !squadTroopIds.has(e[0])) squadTroopIds.set(e[0], Number(id));
+  }
+  return squadTroopIds.get(name);
+}
+/** [[id, count], ...] with every squad replaced by its troops; the same troop appearing twice is merged (loose + squad + other squad). */
+function expandSquads(pairs) {
+  const out = new Map();
+  for (const [id, n] of pairs) {
+    const parts = SQUAD_PARTS[id];
+    if (!parts) { out.set(id, (out.get(id) || 0) + n); continue; }
+    for (const [name, per] of parts) { const tid = squadTroopId(name); if (tid != null) out.set(tid, (out.get(tid) || 0) + n * per); }
+  }
+  return [...out];
+}
