@@ -86,7 +86,9 @@ function loadSite(dir) {
   const ctx = vm.createContext({ console, document: stub(), window: stub(), navigator: stub(), location: stub(), localStorage: stub(), sessionStorage: stub(), innerWidth: 1000, setTimeout, clearTimeout, URL });
   for (const f of files) vm.runInContext(fs.readFileSync(f, 'utf8'), ctx, { filename: f, timeout: 10000 });
   vm.runInContext(CLASSIFIER_PATCH, ctx, { filename: 'classifier-patch.mjs', timeout: 10000 });
-  vm.runInContext("(function () { const eq = ARMY_IDS && ARMY_IDS.equip; if (eq && !eq[61]) eq[61] = ['Portal Pendant', 'equipment/portal_pendant.webp']; })();", ctx);
+  // Equipment the website's table doesn't know yet (vendor/ is re-synced from the site, so they are added here, only when still missing):
+  // 61 Portal Pendant (Minion Prince), 63 Blizzard Axe (Barbarian King, the first Legendary equipment, Craft Event from 9 Dec 2026).
+  vm.runInContext("(function () { const eq = ARMY_IDS && ARMY_IDS.equip; if (!eq) return; if (!eq[61]) eq[61] = ['Portal Pendant', 'equipment/portal_pendant.webp']; if (!eq[63]) eq[63] = ['Blizzard Axe', 'equipment/blizzard_axe.webp']; })();", ctx);
   const api = vm.runInContext('({ canonCode, infoOf, tallyArmyStats, noteStratPlayer, ARMY_IDS, topCode, OPENER_PARTS, partIcon })', ctx);
   return { ...api, hash: sha1(Buffer.concat(files.map(f => fs.readFileSync(f)))) };
 }
