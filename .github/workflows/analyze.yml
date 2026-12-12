@@ -43,7 +43,7 @@ jobs:
         timeout-minutes: 15
         env:
           DATA_DIR: data
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=8192
         run: node src/analyze.mjs --season recent
       - name: Drop stats of weeks that were pruned from weeks/
         run: |

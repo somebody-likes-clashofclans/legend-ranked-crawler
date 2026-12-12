@@ -134,13 +134,17 @@ const METRICS = {
   deftr:   { has: r => r.ld > 0, qual: r => r.ld > 0, cmp: (a, b) => b.dt - a.dt || b.nd - a.nd },
 };
 const tieCmp = (a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0);
+// Ranks are kept as one Int32Array per player and pool ([rank, total, qualified] per metric, -1 = no such metric) instead of an object holding
+// an array per metric: with ~1M players x 3 pools that is the difference between a few hundred MB and several GB of heap.
+const METRIC_NAMES = Object.keys(METRICS);
+const unpackRanks = a => { if (!a) return undefined; const o = {}; METRIC_NAMES.forEach((n, i) => { if (a[i * 3] >= 0) o[n] = [a[i * 3], a[i * 3 + 1], a[i * 3 + 2]]; }); return o; };
 function rankPools(rows, groupFn) {
   const pools = new Map();
   for (const r of rows) { const g = groupFn(r); if (g == null) continue; (pools.get(g) || pools.set(g, []).get(g)).push(r); }
   const ranks = new Map(), lists = new Map();
   for (const [g, pool] of pools) {
     const L = {};
-    for (const [name, M] of Object.entries(METRICS)) {
+    for (const [mi, [name, M]] of Object.entries(METRICS).entries()) {
       const subs = new Map();
       for (const r of pool) { if (!M.has(r)) continue; const k = M.sub ? M.sub(r) : 0; (subs.get(k) || subs.set(k, []).get(k)).push(r); }
       for (const [, members] of subs) {
@@ -150,8 +154,8 @@ function rankPools(rows, groupFn) {
           let rank, q = 1;
           if (pos.has(r.tag)) rank = pos.get(r.tag) + 1;
           else { q = 0; let lo = 0, hi = qual.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (M.cmp(qual[mid], r) < 0) lo = mid + 1; else hi = mid; } rank = lo + 1; }
-          const o = ranks.get(r.tag) || ranks.set(r.tag, {}).get(r.tag);
-          o[name] = [rank, qual.length, q];
+          let o = ranks.get(r.tag); if (!o) ranks.set(r.tag, (o = new Int32Array(METRIC_NAMES.length * 3).fill(-1)));
+          o[mi * 3] = rank; o[mi * 3 + 1] = qual.length; o[mi * 3 + 2] = q;
         }
         if (!M.sub) L[name] = qual;
       }
@@ -174,7 +178,7 @@ function processSeason(season, SITE) {
   const SC = { all: mkScope() };   // league scopes (L2, electro-33, ...) are added as leagues turn up in the data
   const CUTS = { all: mkCut(), L2: mkCut(), L3: mkCut() };
   const getTh = n => SC['th' + n] || (SC['th' + n] = mkScope());
-  const rows = [], extra = new Map(), seen = new Set();
+  const rows = [], seen = new Set();
   const infoCache = new Map();
   const infoOf = code => { let h = infoCache.get(code); if (!h) { const cd = SITE.canonCode(code); h = { cd, inf: SITE.infoOf(cd) }; infoCache.set(code, h); } return h; };
   const idName = (cat, id) => (SITE.ARMY_IDS[cat][id] || [`#${id}`])[0];
@@ -212,10 +216,9 @@ function processSeason(season, SITE) {
       }
 
       // ----- army: each player has ONE current army; their whole-week offense is attributed to it -----
-      const e = { armies: [] };
       if (rec.a && row.la) {
         let dec = null; try { dec = infoOf(rec.a); } catch { dec = null; }
-        if (!dec) { for (const t of targets) t.noCode++; extra.set(tag, e); rows.push(row); continue; }
+        if (!dec) { for (const t of targets) t.noCode++; rows.push(row); continue; }
         const { cd, inf } = dec;
         row.army = cd; row.strategy = inf.cls.strategy; row.opener = inf.cls.openerRaw; row.armyGroup = groupLabel(inf.group);
         const w = row.la, st = row.st, s3 = row.s3, pc = row.pct;
@@ -237,7 +240,6 @@ function processSeason(season, SITE) {
           v.players++; v.uses += w; v.st += st; v.s3 += s3; v.pc += pc;
         }
       } else for (const t of targets) t.noCode++;
-      extra.set(tag, e);
       rows.push(row);
     }
   }
@@ -293,17 +295,21 @@ function processSeason(season, SITE) {
   writeJson(path.join(out, 'summary.json'), { schema: SCHEMA, week, generatedAt, scopes: summary });
 
   // ----- player files: one per last two characters of the tag -----
-  const shards = new Map();
-  for (const r of rows) {
-    const rk = {}; const a = allPool.ranks.get(r.tag); if (a) rk.all = a; const t = thPool.ranks.get(r.tag); if (t) rk.th = t; const lg = lgPool.ranks.get(r.tag); if (lg) rk.league = lg;
-    const { w3, ah, dh, ...rec } = r;
-    const sk = r.tag.slice(1).slice(-2).padStart(2, '_');
-    (shards.get(sk) || shards.set(sk, {}).get(sk))[r.tag] = { ...rec, attackStars: ah, defenseStars: dh, rank: rk };
+  const shardRows = new Map();   // shard key -> indexes into rows (a shard object is built, written and dropped one at a time)
+  rows.forEach((r, i) => { const sk = r.tag.slice(1).slice(-2).padStart(2, '_'); (shardRows.get(sk) || shardRows.set(sk, []).get(sk)).push(i); });
+  for (const [sk, idx] of shardRows) {
+    const s = {};
+    for (const i of idx) {
+      const r = rows[i];
+      const rk = {}; const a = unpackRanks(allPool.ranks.get(r.tag)); if (a) rk.all = a; const t = unpackRanks(thPool.ranks.get(r.tag)); if (t) rk.th = t; const lg = unpackRanks(lgPool.ranks.get(r.tag)); if (lg) rk.league = lg;
+      const { w3, ah, dh, ...rec } = r;
+      s[r.tag] = { ...rec, attackStars: ah, defenseStars: dh, rank: rk };
+    }
+    writeGz(path.join(out, 'players', `${sk}.json.gz`), s);
   }
-  for (const [sk, s] of shards) writeGz(path.join(out, 'players', `${sk}.json.gz`), s);
 
   writeJson(path.join(out, 'meta.json'), {
-    schema: SCHEMA, week, generatedAt, final: isFinal(season), finalizedAt: isFinal(season) ? STATE_META.finalAt || null : null, groups: nGroups, players: rows.length, playerShards: shards.size, thresholds: { minAttacks: MIN_ATK, minDefenses: MIN_DEF }, siteDecoderHash: SITE.hash,
+    schema: SCHEMA, week, generatedAt, final: isFinal(season), finalizedAt: isFinal(season) ? STATE_META.finalAt || null : null, groups: nGroups, players: rows.length, playerShards: shardRows.size, thresholds: { minAttacks: MIN_ATK, minDefenses: MIN_DEF }, siteDecoderHash: SITE.hash,
     scopes: Object.keys(SC),
     definitions: {
       o: 'offense: attacks, 3-star, 2-star, 1-star, 0-star, sum destruction %, sum trophies won attacking',
