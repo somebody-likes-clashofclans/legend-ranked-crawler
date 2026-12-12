@@ -43,6 +43,11 @@ const REFRESH_HOURS = Number(env.REFRESH_HOURS ?? 2);       // re-read this week
 const TOP_N = Number(env.TOP_N ?? 250);                      // priority refresh: the top N players per league by offense trophies and by defense trophies (0 = off)
 const TOP_REFRESH_MIN = Number(env.TOP_REFRESH_MIN ?? 10);   // ...re-read whenever their log is older than this many minutes
 const NO_GROUP_AFTER_HOURS = Number(env.NO_GROUP_AFTER_HOURS ?? 6); // a ranked player with no ranked group this long into the week isn't in one: stop re-profiling them until next week
+// Discovery share: logs of new groups (~100 calls each) used to outrank every profile, so a crawl run found only ~100 new groups and most of the
+// league population was never reached. Now this fraction of tasks goes to profiles first (each profile finds up to one whole group of 100 players).
+const DISCOVERY_SHARE = Math.min(1, Math.max(0, Number(env.DISCOVERY_SHARE ?? 0.5)));
+// Leagues whose unresolved players are profiled before everyone else (the leagues /rankedstats leads with).
+const PROFILE_FIRST = String(env.PROFILE_FIRST ?? 'L2,L3').split(',').map(s => s.trim()).filter(Boolean).map(s => (/^l[123]$/i.test(s) ? s.toUpperCase() : s.toLowerCase()));
 const CLAN_TTL_HOURS = Number(env.CLAN_TTL_HOURS ?? 168);   // re-scan a clan after this long (finds newly promoted members)
 const FINAL_WINDOW_HOURS = Number(env.FINAL_WINDOW_HOURS ?? 24); // the final army sweep only runs this long after a week ended (older battle logs no longer hold that week)
 const PROFILE_RETRY_MIN = Number(env.PROFILE_RETRY_MIN ?? 360);
@@ -67,7 +72,8 @@ const prev = () => S.meta.season - SEASON_SECONDS;
 
 // ---------- queues ----------
 class Queue { constructor() { this.a = []; this.i = 0; } push(x) { this.a.push(x); } pop() { return this.i < this.a.length ? this.a[this.i++] : undefined; } get size() { return this.a.length - this.i; } }
-const qTop = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
+const qTop = new Queue(), qFirst = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
+let discoveryTick = 0;
 const queuedLog = new Set(), queuedProf = new Set(), queuedClan = new Set(), inflight = new Set();
 
 function needProfile(p) {
@@ -89,7 +95,8 @@ function logWanted(kind, season, tag) {
   if (kind === 'final') return !lt || lt < end;
   return !!lt && lt < end && lt < nowSec() - REFRESH_HOURS * 3600; // refresh
 }
-function enqueueLog(season, group, tag, league) {
+// first = the player whose profile just found the group: one call on them registers all 100 members, so it jumps the queue.
+function enqueueLog(season, group, tag, league, first = false) {
   const k = `${season}|${tag}`;
   if (queuedLog.has(k)) return;
   let kind = null;
@@ -97,7 +104,7 @@ function enqueueLog(season, group, tag, league) {
   else if (season === prev() && (FINALIZE || CRAWL_PREVIOUS)) kind = 'final';
   if (!kind || !logWanted(kind, season, tag)) return;
   queuedLog.add(k);
-  (kind === 'new' ? qNew : qFinal).push({ kind, season, group, tag, league });
+  (kind === 'new' ? (first ? qFirst : qNew) : qFinal).push({ kind, season, group, tag, league });
 }
 function noteClan(tag, name, src = 'found') {
   if (!tag) return;
@@ -160,7 +167,7 @@ async function doProfile(tag) {
   if (cs > cur()) { S.meta.season = cs; console.log(`ranked season advanced to ${cs}`); }
   if (cs && cgT) {
     const g = norm(cgT); p.cg = [g, cs];
-    registerGroup(cs, g, tier); enqueueLog(cs, g, tag, tier);
+    registerGroup(cs, g, tier); enqueueLog(cs, g, tag, tier, true);
   }
   if (!(cs >= cur() && cgT) && nowSec() > cur() + NO_GROUP_AFTER_HOURS * 3600) p.ng = cur(); // no group this week (checked again next week)
   if (CRAWL_PREVIOUS && res.previousLeagueSeasonId && res.previousLeagueGroupTag) {
@@ -313,6 +320,8 @@ function nextTask() {
     while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
     while ((j = qArmy.pop())) { if (!inflight.has(`A${j.season}|${j.tag}`)) return { t: 'army', ...j }; }
   }
+  if (DO_DISCOVER) while ((j = qFirst.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  if (DO_DISCOVER && (discoveryTick++ % 10) < Math.round(DISCOVERY_SHARE * 10)) while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
   if (DO_DISCOVER) while ((j = qNew.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_FINAL) while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_REFRESH && !qTop.size && Date.now() - lastTopQ > 30_000) { lastTopQ = Date.now(); fillTop(); }
@@ -381,7 +390,10 @@ function buildQueues() {
   // players that still need a profile (seeds first)
   const tags = Object.keys(S.players);
   for (const t of tags) if (S.players[t].sd) enqueueProfile(t);
+  for (const lg of PROFILE_FIRST) for (const t of tags) if (S.players[t].l === lg) enqueueProfile(t);
   for (const t of tags) enqueueProfile(t);
+  // groups found by a profile whose first log never ran (run ended first): nothing else would ever read them
+  for (const t of tags) { const p = S.players[t]; if (p.cg && p.cg[1] === cur()) { const g = S.groups[`${p.cg[1]}|${p.cg[0]}`]; if (g && g.l && !g.m.length) enqueueLog(cur(), g.g, t, g.l, true); } }
   // unfinished clans
   for (const [t, cl] of Object.entries(S.clans)) {
     if (!cl.ts && !cl.gone && !queuedClan.has(t)) { queuedClan.add(t); (cl.src === 'found' ? qClan1 : qClan0).push(t); }
