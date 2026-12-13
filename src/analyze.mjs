@@ -150,11 +150,15 @@ const tieCmp = (a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0);
 // Ranks are kept as one Int32Array per player and pool ([rank, total, qualified] per metric, -1 = no such metric) instead of an object holding
 // an array per metric: with ~1M players x 3 pools that is the difference between a few hundred MB and several GB of heap.
 const METRIC_NAMES = Object.keys(METRICS);
-const unpackRanks = a => { if (!a) return undefined; const o = {}; METRIC_NAMES.forEach((n, i) => { if (a[i * 3] >= 0) o[n] = [a[i * 3], a[i * 3 + 1], a[i * 3 + 2]]; }); return o; };
+// One flat Int32Array per grouping (all / town hall / league), indexed by the row's position r.i: 3.3M players x 3 groupings used to be ~10M tiny typed
+// arrays in Maps (several GB of heap, the cause of the "heap out of memory" aborts); the flat arrays are ~350 MB each.
+const NM3 = METRIC_NAMES.length * 3;
+const unpackRanks = (flat, i) => { if (i == null) return undefined; const b = i * NM3, o = {}; let any = false; METRIC_NAMES.forEach((n, k) => { if (flat[b + k * 3] >= 0) { o[n] = [flat[b + k * 3], flat[b + k * 3 + 1], flat[b + k * 3 + 2]]; any = true; } }); return any ? o : undefined; };
 function rankPools(rows, groupFn) {
   const pools = new Map();
   for (const r of rows) { const g = groupFn(r); if (g == null) continue; (pools.get(g) || pools.set(g, []).get(g)).push(r); }
-  const ranks = new Map(), lists = new Map();
+  const ranks = new Int32Array(rows.length * NM3).fill(-1), lists = new Map();
+  const pos = new Int32Array(rows.length).fill(-1);   // position among the qualified players of the metric being ranked (reset after each one)
   for (const [g, pool] of pools) {
     const L = {};
     for (const [mi, [name, M]] of Object.entries(METRICS).entries()) {
@@ -162,14 +166,14 @@ function rankPools(rows, groupFn) {
       for (const r of pool) { if (!M.has(r)) continue; const k = M.sub ? M.sub(r) : 0; (subs.get(k) || subs.set(k, []).get(k)).push(r); }
       for (const [, members] of subs) {
         const qual = members.filter(M.qual).sort((a, b) => M.cmp(a, b) || tieCmp(a, b));
-        const pos = new Map(); qual.forEach((r, i) => pos.set(r.tag, i));
+        for (let i = 0; i < qual.length; i++) pos[qual[i].i] = i;
         for (const r of members) {
           let rank, q = 1;
-          if (pos.has(r.tag)) rank = pos.get(r.tag) + 1;
+          if (pos[r.i] >= 0) rank = pos[r.i] + 1;
           else { q = 0; let lo = 0, hi = qual.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (M.cmp(qual[mid], r) < 0) lo = mid + 1; else hi = mid; } rank = lo + 1; }
-          let o = ranks.get(r.tag); if (!o) ranks.set(r.tag, (o = new Int32Array(METRIC_NAMES.length * 3).fill(-1)));
-          o[mi * 3] = rank; o[mi * 3 + 1] = qual.length; o[mi * 3 + 2] = q;
+          const o = r.i * NM3 + mi * 3; ranks[o] = rank; ranks[o + 1] = qual.length; ranks[o + 2] = q;
         }
+        for (const r of qual) pos[r.i] = -1;
         if (!M.sub) L[name] = qual;
       }
     }
@@ -208,7 +212,7 @@ function processSeason(season, SITE) {
       const targets = [SC.all]; if (l) targets.push(SC[l] ||= mkScope()); if (th >= MIN_TH) targets.push(getTh(th));
       const o = rec.o || [0, 0, 0, 0, 0, 0, 0], d = rec.d || [0, 0, 0, 0, 0, 0, 0];
       const row = {
-        tag, name: cleanName(rec.n, tag), th, l, lid: leagueId(l), ln: leagueName(l), cn: rec.cn || null, clan: rec.c || null, hasLg: !!l, tr: rec.tr || 0, rank: rec.r || 0,
+        i: rows.length, tag, name: cleanName(rec.n, tag), th, l, lid: leagueId(l), ln: leagueName(l), cn: rec.cn || null, clan: rec.c || null, hasLg: !!l, tr: rec.tr || 0, rank: rec.r || 0,
         na: (rec.aw || 0) + (rec.al || 0), nd: (rec.dw || 0) + (rec.dl || 0),
         la: o[0], ld: d[0], s3: o[1], st: 3 * o[1] + 2 * o[2] + o[3], pct: o[5], ot: o[6],
         dst: 3 * d[1] + 2 * d[2] + d[3], d3: d[1], dz: d[4], dpct: d[5], dt: d[6], ah: [o[4], o[3], o[2], o[1]], dh: [d[4], d[3], d[2], d[1]], ok: rec.ok ? 1 : 0, logged: !!rec.o,
@@ -333,8 +337,8 @@ function processSeason(season, SITE) {
     const s = {};
     for (const i of idx) {
       const r = rows[i];
-      const rk = {}; const a = unpackRanks(allPool.ranks.get(r.tag)); if (a) rk.all = a; const t = unpackRanks(thPool.ranks.get(r.tag)); if (t) rk.th = t; const lg = unpackRanks(lgPool.ranks.get(r.tag)); if (lg) rk.league = lg;
-      const { w3, ah, dh, ...rec } = r;
+      const rk = {}; const a = unpackRanks(allPool.ranks, r.i); if (a) rk.all = a; const t = unpackRanks(thPool.ranks, r.i); if (t) rk.th = t; const lg = unpackRanks(lgPool.ranks, r.i); if (lg) rk.league = lg;
+      const { w3, ah, dh, i: _i, ...rec } = r;
       s[r.tag] = { ...rec, attackStars: ah, defenseStars: dh, rank: rk };
     }
     writeGz(path.join(out, 'players', `${sk}.json.gz`), s);
