@@ -122,7 +122,9 @@ function openerIconPaths(SITE, raw, code) {
 // min / mixed are filled in after all players are read (see "hit rate distribution" in processSeason).
 // maxAtt = the most attacks any counted player made. Below 20 attacks a rate of 95-99.9% is impossible (19/20 is the first one), so b[19] stays empty:
 // readers should merge b[18] + b[19] into one "90-99%" bar when maxAtt < 20.
-const mkHit = () => ({ min: 0, mixed: false, n: 0, perfect: 0, maxAtt: 0, b: new Array(21).fill(0) });
+const mkHit = () => ({ min: 0, mixed: false, n: 0, perfect: 0, maxAtt: 0, b: new Array(21).fill(0), t: [] });
+// t[k] = number of counted players with exactly k 3-star attacks. With only 14-18 battles a week the percent buckets are lumpy (every rate is a multiple of 1/n),
+// so Dragon / Electro readers should plot t instead (t.length - 1 <= maxAtt).
 const mkG = () => ({ tracked: 0, players: 0, active: 0, attGame: 0, defGame: 0, att: 0, st: 0, s3: 0, pct: 0, def: 0, dst: 0, dpct: 0, ot: 0, dt: 0, complete: 0, astars: [0, 0, 0, 0], dstars: [0, 0, 0, 0] });
 const mkScope = () => ({
   G: mkG(), hit: mkHit(), withCode: 0, noCode: 0, groups: new Map(), siege: new Map(), noSiege: { n: 0, p: 0, st: 0, s3: 0, pct: 0 }, leagues: new Map(), thMix: new Map(),
@@ -271,7 +273,7 @@ function processSeason(season, SITE) {
     if (!r.logged || !r.la || r.la < hitNeed(r.l)) continue;
     for (const t of [SC.all, r.l && SC[r.l], r.th >= MIN_TH && SC['th' + r.th]]) {
       if (!t) continue;
-      const h = t.hit; h.n++; if (r.la > h.maxAtt) h.maxAtt = r.la;
+      const h = t.hit; h.n++; if (r.la > h.maxAtt) h.maxAtt = r.la; while (h.t.length <= r.s3) h.t.push(0); h.t[r.s3]++;
       if (r.s3 >= r.la) { h.perfect++; h.b[20]++; } else h.b[Math.min(19, Math.floor(100 * r.s3 / r.la / 5))]++;
     }
   }
