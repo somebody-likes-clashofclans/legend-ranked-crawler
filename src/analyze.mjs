@@ -25,7 +25,7 @@ const SCHEMA = 1;
 const MIN_ATK = 10, MIN_DEF = 10, TOP_N = 10, MIN_TH = 7, MAX_TH = 99;
 const MAX_GROUPS = 100, MAX_BEST_GROUPS = 40, MAX_VARIANTS = 10, STRAT_SHOW = 12, STRAT_ROWS = 10, MIN_STRAT_ATK = 10;
 // Stats / dashboard cover the same leagues the crawler targets by default (Dragon 28-30, Electro 31-33, Legend II/III); ANALYZE_LEAGUES overrides it (e.g. L1,L2,L3 or ALL).
-// Cutoff (promote / demote) numbers exist only for the leagues listed in ZONE_PCT below.
+// Cutoff (promote / demote) numbers exist for the leagues listed in ZONE_PCT below (Legend II / III, Electro, Dragon).
 const ANALYZE_LIST = String(env.ANALYZE_LEAGUES || DEFAULT_LEAGUES).split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 const analyzeLeague = l => !l || ANALYZE_LIST.includes('all') || ANALYZE_LIST.includes(String(l).toLowerCase());
 // Ordering (higher league first) and display name for any league code: Legend I/II/III (L1-L3) sit above every numbered league ('electro-33' = 33, 'dragon-28' = 28).
@@ -50,7 +50,14 @@ const pct = (a, b) => (b ? +(100 * a / b).toFixed(1) : 0);
 //   promotion cutoff = trophies of the LAST promoted spot (what you need to promote)
 //   demotion cutoff  = trophies of the LAST SAFE spot (what you need to stay out of the demotion zone)
 // Only full groups with every player's trophies known are counted, so a half-crawled group can't skew the numbers.
-const ZONE_PCT = { L2: { promote: 3, demote: 15 }, L3: { promote: 5, demote: 15 } };
+// Dragon / Electro percentages come from the bot's ranked_leagues.json (Supercell support + wiki table). The 'all' scope stays Legend II + III only,
+// because trophy cutoffs of different league tiers can't be averaged together.
+const ZONE_PCT = {
+  L2: { promote: 3, demote: 15 }, L3: { promote: 5, demote: 15 },
+  'electro-33': { promote: 15, demote: 15 }, 'electro-32': { promote: 20, demote: 15 }, 'electro-31': { promote: 20, demote: 15 },
+  'dragon-30': { promote: 25, demote: 15 }, 'dragon-29': { promote: 25, demote: 15 }, 'dragon-28': { promote: 30, demote: 15 },
+};
+const LEGEND_LEAGUES = new Set(['L2', 'L3']);
 const GROUP_SIZE = 100;
 const mkCutSide = () => ({ n: 0, sum: 0, min: Infinity, max: -Infinity });
 const mkCut = () => ({ groups: 0, promote: mkCutSide(), demote: mkCutSide() });
@@ -62,7 +69,8 @@ function noteGroupCutoffs(cuts, g) {
   if (!zone || tr.length < GROUP_SIZE || tr.some(t => t <= 0)) return;
   tr.sort((a, b) => b - a);
   const spots = Math.round(zone.promote / 100 * tr.length), down = Math.round(zone.demote / 100 * tr.length);
-  for (const c of [cuts[g.league], cuts.all]) {
+  for (const c of [cuts[g.league] ||= mkCut(), LEGEND_LEAGUES.has(g.league) ? cuts.all : null]) {
+    if (!c) continue;
     c.groups++;
     if (spots > 0) addCut(c.promote, tr[spots - 1]);
     if (down > 0) addCut(c.demote, tr[tr.length - down - 1]);
@@ -112,7 +120,9 @@ function openerIconPaths(SITE, raw, code) {
 // Hit rate = 3-star rate. The distribution only counts players who made at least half of the battles available in their league (lower leagues
 // have fewer, so a fixed minimum left them empty): 20 five-percent buckets (0-4.9% ... 95-99.9%) plus b[20] = exactly 100%.
 // min / mixed are filled in after all players are read (see "hit rate distribution" in processSeason).
-const mkHit = () => ({ min: 0, mixed: false, n: 0, perfect: 0, b: new Array(21).fill(0) });
+// maxAtt = the most attacks any counted player made. Below 20 attacks a rate of 95-99.9% is impossible (19/20 is the first one), so b[19] stays empty:
+// readers should merge b[18] + b[19] into one "90-99%" bar when maxAtt < 20.
+const mkHit = () => ({ min: 0, mixed: false, n: 0, perfect: 0, maxAtt: 0, b: new Array(21).fill(0) });
 const mkG = () => ({ tracked: 0, players: 0, active: 0, attGame: 0, defGame: 0, att: 0, st: 0, s3: 0, pct: 0, def: 0, dst: 0, dpct: 0, ot: 0, dt: 0, complete: 0, astars: [0, 0, 0, 0], dstars: [0, 0, 0, 0] });
 const mkScope = () => ({
   G: mkG(), hit: mkHit(), withCode: 0, noCode: 0, groups: new Map(), siege: new Map(), noSiege: { n: 0, p: 0, st: 0, s3: 0, pct: 0 }, leagues: new Map(), thMix: new Map(),
@@ -257,7 +267,7 @@ function processSeason(season, SITE) {
     if (!r.logged || !r.la || r.la < hitNeed(r.l)) continue;
     for (const t of [SC.all, r.l && SC[r.l], r.th >= MIN_TH && SC['th' + r.th]]) {
       if (!t) continue;
-      const h = t.hit; h.n++;
+      const h = t.hit; h.n++; if (r.la > h.maxAtt) h.maxAtt = r.la;
       if (r.s3 >= r.la) { h.perfect++; h.b[20]++; } else h.b[Math.min(19, Math.floor(100 * r.s3 / r.la / 5))]++;
     }
   }
