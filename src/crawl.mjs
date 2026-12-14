@@ -42,6 +42,10 @@ const FINALIZE = (env.FINALIZE ?? '1') !== '0';             // after the week ro
 const REFRESH_HOURS = Number(env.REFRESH_HOURS ?? 2);       // re-read this week's logs when older than this (0 = never); stalest first, so the crawl keeps cycling through everyone
 const TOP_N = Number(env.TOP_N ?? 250);                      // priority refresh: the top N players per league by offense trophies and by defense trophies (0 = off)
 const TOP_REFRESH_MIN = Number(env.TOP_REFRESH_MIN ?? 10);   // ...re-read whenever their log is older than this many minutes
+// Group lane: every response of /leaguegroup carries the CURRENT trophies of all 100 members, so ONE call per group refreshes the whole group (the promotion / demotion
+// cutoffs are built from those trophies). Per-player log refreshes are 100x too slow to keep them current, so groups whose data is older than this get one call each, stalest first.
+const GROUP_REFRESH_MIN = Number(env.GROUP_REFRESH_MIN ?? 30);   // 0 = off
+const GROUP_SHARE = Math.min(1, Math.max(0, Number(env.GROUP_SHARE ?? 0.7))); // share of refresh-run tasks given to the group lane while groups are due
 const NO_GROUP_AFTER_HOURS = Number(env.NO_GROUP_AFTER_HOURS ?? 6); // a ranked player with no ranked group this long into the week isn't in one: stop re-profiling them until next week
 // Discovery share: logs of new groups (~100 calls each) used to outrank every profile, so a crawl run found only ~100 new groups and most of the
 // league population was never reached. Now this fraction of tasks goes to profiles first (each profile finds up to one whole group of 100 players).
@@ -72,7 +76,7 @@ const prev = () => S.meta.season - SEASON_SECONDS;
 
 // ---------- queues ----------
 class Queue { constructor() { this.a = []; this.i = 0; } push(x) { this.a.push(x); } pop() { return this.i < this.a.length ? this.a[this.i++] : undefined; } get size() { return this.a.length - this.i; } }
-const qTop = new Queue(), qFirst = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qClan2 = new Queue();
+const qTop = new Queue(), qFirst = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qGrp = new Queue(), qClan2 = new Queue();
 let discoveryTick = 0;
 const queuedLog = new Set(), queuedProf = new Set(), queuedClan = new Set(), inflight = new Set();
 
@@ -292,6 +296,7 @@ async function doLogs(job) {
     else if (season === prev()) q.pg = [group, season];
     enqueueLog(season, group, m.tag, g.l);
   }
+  if (job.grp) c.grpRefresh = (c.grpRefresh || 0) + 1;
   if (kind === 'final') c.logFinal++; else if (kind === 'refresh') c.logRefresh++; else c.log++;
   return true;
 }
@@ -328,6 +333,10 @@ function nextTask() {
   while ((j = qTop.pop())) { if (topDue(j) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_DISCOVER) while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
   if (DO_DISCOVER) for (const q of [qClan0, qClan1]) while ((j = q.pop())) { queuedClan.delete(j); const cl = S.clans[j]; if (cl && !cl.ts && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
+  if (DO_REFRESH && GROUP_REFRESH_MIN > 0 && (grpTick++ % 10) < Math.round(GROUP_SHARE * 10)) {
+    if (!qGrp.size && Date.now() - lastGrpQ > 30_000) { lastGrpQ = Date.now(); fillGroups(); }
+    while ((j = qGrp.pop())) { if (grpDue(j) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  }
   if (DO_REFRESH) while ((j = qRefresh.pop())) { if (logWanted('refresh', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_DISCOVER) while ((j = qClan2.pop())) { const cl = S.clans[j]; if (cl && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
   // nothing left but time remains: queue the next lap of refreshes (at most once a minute)
@@ -369,6 +378,23 @@ function fillTop() { // queue the priority players whose log is older than TOP_R
   return due.length;
 }
 const topDue = j => { const lt = S.players[j.tag]?.lt?.[j.season]; return !!lt && lt < nowSec() - TOP_REFRESH_MIN * 60 && lt < j.season + SEASON_SECONDS; };
+
+// ---- group lane: one call per group whose data (all 100 members' trophies) is older than GROUP_REFRESH_MIN, stalest group first ----
+let grpTick = 0, lastGrpQ = 0;
+const grpDue = j => { const g = S.groups[`${j.season}|${j.group}`]; return !!g && j.season === cur() && (g.ts || 0) < nowSec() - GROUP_REFRESH_MIN * 60 && nowSec() < j.season + SEASON_SECONDS; };
+function fillGroups() {
+  const due = [];
+  for (const g of Object.values(S.groups)) {
+    if (g.s !== cur() || !g.l || !g.m.length || (g.ts || 0) >= nowSec() - GROUP_REFRESH_MIN * 60) continue;
+    let best = null, bl = Infinity;                                  // the member whose own log is the stalest: that read also freshens his stats
+    for (const t of g.m) { const lt = S.players[t]?.lt?.[g.s] || 0; if (lt < bl) { bl = lt; best = t; } }
+    if (best) due.push({ ts: g.ts || 0, j: { kind: bl ? 'refresh' : 'new', season: g.s, group: g.g, tag: best, league: g.l, grp: 1 } });
+  }
+  due.sort((a, b) => a.ts - b.ts);
+  for (const x of due) qGrp.push(x.j);
+  if (due.length) console.log(`group lane: ${due.length} groups older than ${GROUP_REFRESH_MIN} min`);
+  return due.length;
+}
 
 // Everyone in this week's groups whose log is older than REFRESH_HOURS, stalest first. Called at the start of a run and again
 // whenever all other work is done, so after discovery finishes the crawl keeps cycling through every player until the time is up.
