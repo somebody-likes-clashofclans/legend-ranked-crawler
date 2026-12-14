@@ -32,7 +32,7 @@ jobs:
     needs: guard
     if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 85
     concurrency:
       group: crawl-legend-ranked    # crawl, refresh and finalize all write the crawl state: one at a time
       cancel-in-progress: false
@@ -50,7 +50,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/data-restore.sh
       - name: Final sweep
-        timeout-minutes: 35
+        timeout-minutes: 75   # budget (up to 60) + ~2 min loading the state + saving; a step timeout kills the run before it can save
         env:
           MODE: finalize
           COC_API_KEY: ${{ secrets.COC_API_KEY }}
@@ -60,6 +60,7 @@ jobs:
           MAX_MINUTES: ${{ github.event.inputs.minutes || '25' }}
           MAX_RPS: ${{ vars.MAX_RPS || '20' }}
           KEEP_WEEKS: ${{ vars.KEEP_WEEKS || '6' }}
+          SAVE_EVERY_MIN: 12    # every save blocks ~2.5 min with this state size
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=4096
         run: node src/crawl.mjs

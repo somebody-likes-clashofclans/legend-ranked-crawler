@@ -46,6 +46,10 @@ const TOP_REFRESH_MIN = Number(env.TOP_REFRESH_MIN ?? 10);   // ...re-read whene
 // cutoffs are built from those trophies). Per-player log refreshes are 100x too slow to keep them current, so groups whose data is older than this get one call each, stalest first.
 const GROUP_REFRESH_MIN = Number(env.GROUP_REFRESH_MIN ?? 30);   // 0 = off
 const GROUP_SHARE = Math.min(1, Math.max(0, Number(env.GROUP_SHARE ?? 0.7))); // share of refresh-run tasks given to the group lane while groups are due
+// A week counts as final once THESE leagues are fully re-read (default Legend II / III: ~4,400 groups). Dragon / Electro hold ~3.4 million players: they are re-read
+// afterwards on a best-effort basis (qFinalLow) and no longer keep the whole week from ever being marked final (that is why finalize runs never finished).
+const FINAL_LEAGUES = new Set(String(env.FINAL_LEAGUES ?? 'L2,L3').split(',').map(x => x.trim()).filter(Boolean).map(x => (/^l[123]$/i.test(x) ? x.toUpperCase() : x.toLowerCase())));
+const isFinalLeague = l => FINAL_LEAGUES.has(l);
 const NO_GROUP_AFTER_HOURS = Number(env.NO_GROUP_AFTER_HOURS ?? 6); // a ranked player with no ranked group this long into the week isn't in one: stop re-profiling them until next week
 // Discovery share: logs of new groups (~100 calls each) used to outrank every profile, so a crawl run found only ~100 new groups and most of the
 // league population was never reached. Now this fraction of tasks goes to profiles first (each profile finds up to one whole group of 100 players).
@@ -76,7 +80,7 @@ const prev = () => S.meta.season - SEASON_SECONDS;
 
 // ---------- queues ----------
 class Queue { constructor() { this.a = []; this.i = 0; } push(x) { this.a.push(x); } pop() { return this.i < this.a.length ? this.a[this.i++] : undefined; } get size() { return this.a.length - this.i; } }
-const qTop = new Queue(), qFirst = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qGrp = new Queue(), qClan2 = new Queue();
+const qTop = new Queue(), qFirst = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qGrp = new Queue(), qFinalLow = new Queue(), qFinalGrp = new Queue(), qClan2 = new Queue();
 let discoveryTick = 0;
 const queuedLog = new Set(), queuedProf = new Set(), queuedClan = new Set(), inflight = new Set();
 
@@ -108,7 +112,7 @@ function enqueueLog(season, group, tag, league, first = false) {
   else if (season === prev() && (FINALIZE || CRAWL_PREVIOUS)) kind = 'final';
   if (!kind || !logWanted(kind, season, tag)) return;
   queuedLog.add(k);
-  (kind === 'new' ? (first ? qFirst : qNew) : qFinal).push({ kind, season, group, tag, league });
+  (kind === 'new' ? (first ? qFirst : qNew) : isFinalLeague(league) ? qFinal : qFinalLow).push({ kind, season, group, tag, league });
 }
 function noteClan(tag, name, src = 'found') {
   if (!tag) return;
@@ -322,6 +326,7 @@ const finalPending = () => !!(FINALIZE || ARMIES) && S.meta.finalSeason !== prev
 function nextTask() {
   let j;
   if (DO_FINAL && finalPending()) {
+    while ((j = qFinalGrp.pop())) { if (finalGrpDue(j) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
     while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
     while ((j = qArmy.pop())) { if (!inflight.has(`A${j.season}|${j.tag}`)) return { t: 'army', ...j }; }
   }
@@ -329,6 +334,7 @@ function nextTask() {
   if (DO_DISCOVER && (discoveryTick++ % 10) < Math.round(DISCOVERY_SHARE * 10)) while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
   if (DO_DISCOVER) while ((j = qNew.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_FINAL) while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  if (DO_FINAL && !DO_REFRESH) while ((j = qFinalLow.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_REFRESH && !qTop.size && Date.now() - lastTopQ > 30_000) { lastTopQ = Date.now(); fillTop(); }
   while ((j = qTop.pop())) { if (topDue(j) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_DISCOVER) while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
@@ -378,6 +384,20 @@ function fillTop() { // queue the priority players whose log is older than TOP_R
   return due.length;
 }
 const topDue = j => { const lt = S.players[j.tag]?.lt?.[j.season]; return !!lt && lt < nowSec() - TOP_REFRESH_MIN * 60 && lt < j.season + SEASON_SECONDS; };
+
+// ---- final group sweep: for last week's groups of the FINAL leagues not read since the week ended, ONE call (stalest member) re-reads all 100 members' final trophies ----
+const finalGrpDue = j => { const g = S.groups[`${j.season}|${j.group}`]; return !!g && j.season === prev() && (g.ts || 0) < j.season + SEASON_SECONDS; };
+function fillFinalGroups() {
+  let n = 0;
+  for (const g of Object.values(S.groups)) {
+    if (g.s !== prev() || !isFinalLeague(g.l) || !g.m.length || (g.ts || 0) >= g.s + SEASON_SECONDS) continue;
+    let best = null, bl = Infinity;
+    for (const t of g.m) { const lt = S.players[t]?.lt?.[g.s] || 0; if (lt < g.s + SEASON_SECONDS && lt < bl) { bl = lt; best = t; } }
+    if (best) { qFinalGrp.push({ kind: bl ? 'final' : 'new', season: g.s, group: g.g, tag: best, league: g.l, grp: 1, ts: g.ts || 0 }); n++; }
+  }
+  qFinalGrp.a.sort((x, y) => x.ts - y.ts); // stalest group first
+  return n;
+}
 
 // ---- group lane: one call per group whose data (all 100 members' trophies) is older than GROUP_REFRESH_MIN, stalest group first ----
 let grpTick = 0, lastGrpQ = 0;
@@ -431,10 +451,11 @@ function buildQueues() {
     if (!g.l && !CRAWL_PREVIOUS) continue;
     for (const t of g.m) {
       enqueueLog(g.s, g.g, t, g.l);
-      if (ARMIES && g.s === prev() && finalPending() && armySweepOpen() && S.players[t]?.lt?.[g.s] >= g.s + SEASON_SECONDS) qArmy.push({ season: g.s, group: g.g, tag: t, league: g.l });
+      if (ARMIES && g.s === prev() && isFinalLeague(g.l) && finalPending() && armySweepOpen() && S.players[t]?.lt?.[g.s] >= g.s + SEASON_SECONDS) qArmy.push({ season: g.s, group: g.g, tag: t, league: g.l });
     }
   }
   if (DO_REFRESH) topUpRefresh();
+  if (DO_FINAL && finalPending()) console.log(`final sweep: ${fillFinalGroups()} groups of ${[...FINAL_LEAGUES]} to re-read once | per-player logs queued: ${qFinal.size} in ${[...FINAL_LEAGUES]}, ${qFinalLow.size} in other leagues (best effort) | army sweep ${qArmy.size}`);
 }
 
 // The current ranked season id comes from the game (one profile call), not from arithmetic: only when no profile is
