@@ -56,6 +56,7 @@ const NO_GROUP_AFTER_HOURS = Number(env.NO_GROUP_AFTER_HOURS ?? 6); // a ranked 
 const DISCOVERY_SHARE = Math.min(1, Math.max(0, Number(env.DISCOVERY_SHARE ?? 0.5)));
 // Leagues whose unresolved players are profiled before everyone else (the leagues /rankedstats leads with).
 const PROFILE_FIRST = String(env.PROFILE_FIRST ?? 'L2,L3').split(',').map(s => s.trim()).filter(Boolean).map(s => (/^l[123]$/i.test(s) ? s.toUpperCase() : s.toLowerCase()));
+const PROFILE_WEIGHT = Math.max(1, Number(env.PROFILE_WEIGHT ?? 2)); // profile slots per round-robin cycle for PROFILE_FIRST leagues (other leagues get 1)
 const CLAN_TTL_HOURS = Number(env.CLAN_TTL_HOURS ?? 168);   // re-scan a clan after this long (finds newly promoted members)
 const FINAL_WINDOW_HOURS = Number(env.FINAL_WINDOW_HOURS ?? 24); // the final army sweep only runs this long after a week ended (older battle logs no longer hold that week)
 const PROFILE_RETRY_MIN = Number(env.PROFILE_RETRY_MIN ?? 360);
@@ -436,8 +437,15 @@ function buildQueues() {
   // players that still need a profile (seeds first)
   const tags = Object.keys(S.players);
   for (const t of tags) if (S.players[t].sd) enqueueProfile(t);
-  for (const lg of PROFILE_FIRST) for (const t of tags) if (S.players[t].l === lg) enqueueProfile(t);
-  for (const t of tags) enqueueProfile(t);
+  // Weighted round-robin across leagues (was: all PROFILE_FIRST players, then everyone else). A profile that finds a group registers up to 100 players of that league,
+  // so every league needs profiles from the start of the week or the lower leagues (Electro 32 and below) get no stats until L2/L3 are done (~2 days).
+  // PROFILE_FIRST leagues get PROFILE_WEIGHT slots per cycle, every other league 1.
+  { const buckets = new Map();
+    for (const t of tags) { const k = S.players[t].l || '?'; if (!buckets.has(k)) buckets.set(k, []); buckets.get(k).push(t); }
+    const lanes = [...buckets.entries()].map(([k, a]) => ({ a, i: 0, w: PROFILE_FIRST.includes(k) ? PROFILE_WEIGHT : 1 }));
+    let left = lanes.length;
+    while (left) { left = 0; for (const L of lanes) { for (let n = 0; n < L.w && L.i < L.a.length; n++) enqueueProfile(L.a[L.i++]); if (L.i < L.a.length) left++; } }
+  }
   // groups found by a profile whose first log never ran (run ended first): nothing else would ever read them
   for (const t of tags) { const p = S.players[t]; if (p.cg && p.cg[1] === cur()) { const g = S.groups[`${p.cg[1]}|${p.cg[0]}`]; if (g && g.l && !g.m.length) enqueueLog(cur(), g.g, t, g.l, true); } }
   // unfinished clans
