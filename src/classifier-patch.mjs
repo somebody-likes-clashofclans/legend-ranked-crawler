@@ -4,9 +4,15 @@
 //
 //  1. Electro Dragons are never a "Farming Army". Mass E-Drag (TH16+, 6+ Electro Dragons) is named "E-Drags" like /wararmies does.
 //  2. Backpack Arrow (Air Def Snipe): Hydra core + Duke Rocket Backpack + Queen Giant Arrow + no Earthquakes.
+//  3. "Pekka Titan Smash": more than 3 P.E.K.K.A Titan Squads (P.E.K.K.A + Electro Titan pairs). The site's classifier has no such core and
+//     filed these armies (their Healer Squad + Revive) under "Super Yeti Revive".
+//  4. "Super Yeti Revive" needs an actual Super Yeti in the army; a Revive spell alone no longer makes it one (same as /wararmies).
 export const CLASSIFIER_PATCH = String.raw`(function () {
   if (typeof deduceStrategyName !== 'function' || typeof isFarmingArmy !== 'function') return;
   const AIR_SNIPE = 'Backpack Arrow (Air Def Snipe)', AIR_SNIPE_STRATEGY = 'Backpack Arrow Hydra (Air Def Snipe)';
+  const PEKKA_CORE = 'Pekka Titan Smash';
+  // cores that /wararmies checks BEFORE the P.E.K.K.A Titan rule: they keep their name
+  const OUTRANKS_PEKKA = new Set(['Super Bowler Smash', 'Throwers', 'Super Minions + Rocket Balloons (Norman)', 'Fireball Rocketballoons', 'Rocket Balloon Snipe', 'Root Riders', 'Drag LaLo', 'Dragon Riders', 'Duke Charge Hybrid', 'Thrower Totem Spam', 'Meteor Golem Smash', 'Queen Charge Hybrid', 'Mass E-Drag Chain Spam', 'Super Dragon Smash']);
 
   // 1) farming check without the Electro Dragon rule
   isFarmingArmy = function (parsedArmy) {
@@ -31,6 +37,30 @@ export const CLASSIFIER_PATCH = String.raw`(function () {
       if (ed > 5 && (townHall == null || townHall >= 16)) return { strategy: 'E-Drags', opener: 'Spam Opener', openerRaw: 'Spam Opener', core: 'E-Drags' };
     }
     const res = original(army, townHall);
+    // 3) + 4) Pekka Titan Smash / no Super Yeti Revive without a Super Yeti (same rules and order as /wararmies)
+    if (res && res.core && army && army.troops) {
+      const count = (n) => army.troops.reduce((s, t) => (t.name === n ? s + (t.count || 0) : s), 0);
+      let core = res.core;
+      if (Math.min(count('P.E.K.K.A'), count('Electro Titan')) > 3 && !OUTRANKS_PEKKA.has(core)) {
+        core = PEKKA_CORE;
+      } else if (core === 'Super Yeti Revive' && count('Super Yeti') === 0) {
+        if (count('Lava Hound') + count('Ice Hound') > 0) core = 'LaLo Precision Dive';
+        else {
+          let best = null, bestSpace = 0;
+          for (const t of army.troops) {
+            if (['Healer', 'Baby Dragon', 'Drop Ship'].includes(t.name)) continue;
+            const space = (t.count || 0) * (TROOP_HOUSING[t.name] || 1);
+            if (space > bestSpace) { bestSpace = space; best = t.name; }
+          }
+          core = best ? best + ' Smash' : 'Mixed Army Smash';
+        }
+      }
+      if (core !== res.core) {
+        const fixed = Object.assign({}, res, { core });
+        fixed.strategy = String(res.strategy).split(capitalizeWords(res.core)).join(capitalizeWords(core));
+        return fixed;
+      }
+    }
     // 2) air defense snipe, decided after the core is known (same rule as /wararmies)
     if (res && res.openerRaw === 'Spam Opener' && res.core === 'Hydra Air Smash' && army) {
       const gear = (h) => new Set([h && h.equip1, h && h.equip2].filter(Boolean));
