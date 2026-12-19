@@ -52,6 +52,13 @@ jobs:
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=8192
         run: node src/leaderboard.mjs --season recent
+      - name: Bot lists (per-league benchmarks, attack / defense / group boards)
+        continue-on-error: true   # the main stats still get published if this step fails
+        timeout-minutes: 15
+        env:
+          DATA_DIR: data
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: node src/bot-lists.mjs --season recent
       - name: Drop stats of weeks that were pruned from weeks/
         run: |
           for d in data/stats/*/; do
