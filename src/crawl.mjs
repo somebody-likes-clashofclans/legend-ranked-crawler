@@ -11,6 +11,7 @@
 //   1 new logs for this week's groups   2 finalize last week's logs   3 profiles (finds new groups)
 //   4 clan scans (finds new players)    5 live refresh of this week's logs / old clans
 import fs from 'node:fs';
+import v8 from 'node:v8';
 import { env, nowSec, norm, enc, sleep, leagueCode, isLegendTier, DEFAULT_LEAGUES, leagueOf, readTagFile, parseTags, readJson, writeJson, readGz, paths, SEASON_SECONDS, DATA_DIR } from './lib.mjs';
 import { api, apiStats, API_KEY, API_BASE } from './api.mjs';
 import { Store } from './store.mjs';
@@ -64,15 +65,20 @@ const SEASON_ANCHOR = Number(env.SEASON_ANCHOR || 1796014800); // any known seas
 const KEEP_WEEKS = Number(env.KEEP_WEEKS || 0);             // 0 = keep every week
 const SAVE_EVERY_MIN = Number(env.SAVE_EVERY_MIN || 5);
 const LIMIT_CALLS = Number(env.MAX_CALLS || 0);             // >0 = stop after N API calls (test runs)
+// Memory: the saved state is millions of players, so queues must stay small. One run only makes ~30-40k calls, so each queue keeps at most QUEUE_MAX jobs.
+// Jobs that don't fit are not lost: every job is derived from the saved state, so buildQueues() finds them again next run (the number dropped is reported as queueDropped).
+const QUEUE_MAX = Number(env.QUEUE_MAX || 60000);
+// Memory guard: when the heap stays above MEM_STOP (share of V8's heap limit) for two 5 s checks, stop taking jobs, save and exit normally instead of crashing and losing the run (0 = off).
+const MEM_STOP = Number(env.MEM_STOP ?? 0.9);
 
 const S = new Store();
 const started = Date.now();
 const deadline = started + MAX_MINUTES * 60_000;
 // Last line of defence against a run that never ends (this is what used to hit the 55 min job limit): whatever is stuck, save and exit 5 min after the budget.
 setTimeout(() => { console.error('watchdog: still running 5 min past the budget - saving and exiting'); try { S.save(); } catch (e) { console.error('watchdog save failed:', e.message); } process.exit(0); }, (MAX_MINUTES + 5) * 60_000);
-let stopping = false, fatal = null;
+let stopping = false, fatal = null, memStop = false;
 const c = { log: 0, logFinal: 0, logRefresh: 0, profile: 0, clan: 0, fail: 0, newPlayers: 0, newGroups: 0, newClans: 0,
-            logMismatch: 0, armyFound: 0, armyNone: 0, armyFinal: 0, armyFinalNone: 0, finalFail: 0, thFetched: 0, gone: 0, leagueNames: {}, seedsOutsideTarget: [], clanMembersNoLeague: 0 };
+            logMismatch: 0, queueDropped: 0, armyFound: 0, armyNone: 0, armyFinal: 0, armyFinalNone: 0, finalFail: 0, thFetched: 0, gone: 0, leagueNames: {}, seedsOutsideTarget: [], clanMembersNoLeague: 0 };
 
 // ---------- time / season ----------
 const anchorSeason = () => SEASON_ANCHOR + Math.floor((nowSec() - SEASON_ANCHOR) / SEASON_SECONDS) * SEASON_SECONDS;
@@ -95,6 +101,7 @@ function needProfile(p) {
 }
 function enqueueProfile(tag) {
   if (queuedProf.has(tag) || !needProfile(S.players[tag])) return;
+  if (qProf.size >= QUEUE_MAX) { c.queueDropped++; return; }
   queuedProf.add(tag); qProf.push(tag);
 }
 function logWanted(kind, season, tag) {
@@ -112,8 +119,10 @@ function enqueueLog(season, group, tag, league, first = false) {
   if (season === cur()) kind = 'new';
   else if (season === prev() && (FINALIZE || CRAWL_PREVIOUS)) kind = 'final';
   if (!kind || !logWanted(kind, season, tag)) return;
+  const q = kind === 'new' ? (first ? qFirst : qNew) : isFinalLeague(league) ? qFinal : qFinalLow;
+  if (q !== qFirst && q.size >= QUEUE_MAX) { c.queueDropped++; return; } // qFirst is tiny (one entry per group found by a profile) and must never be dropped
   queuedLog.add(k);
-  (kind === 'new' ? (first ? qFirst : qNew) : isFinalLeague(league) ? qFinal : qFinalLow).push({ kind, season, group, tag, league });
+  q.push({ kind, season, group, tag, league });
 }
 function noteClan(tag, name, src = 'found') {
   if (!tag) return;
@@ -121,7 +130,9 @@ function noteClan(tag, name, src = 'found') {
   const cl = S.clans[tag];
   if (cl) { if (name && !cl.n) cl.n = name; return; }
   S.clans[tag] = { n: name || null, src }; c.newClans++;
-  queuedClan.add(tag); (src === 'found' ? qClan1 : qClan0).push(tag);
+  const q = src === 'found' ? qClan1 : qClan0;
+  if (q.size >= QUEUE_MAX) { c.queueDropped++; return; } // still in S.clans without a scan time: buildQueues() picks it up next run
+  queuedClan.add(tag); q.push(tag);
 }
 function registerGroup(season, group, league) {
   const key = `${season}|${group}`;
@@ -425,33 +436,35 @@ function topUpRefresh() {
   const jobs = [];
   for (const g of Object.values(S.groups)) {
     if (g.s !== cur() || !g.l) continue;
-    for (const t of g.m) if (logWanted('refresh', g.s, t)) jobs.push({ lt: S.players[t].lt[g.s], j: { kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l } });
+    for (const t of g.m) if (logWanted('refresh', g.s, t)) jobs.push([S.players[t].lt[g.s], g, t]); // light tuples: job objects are only built for the stalest QUEUE_MAX
   }
-  jobs.sort((a, b) => a.lt - b.lt);
-  for (const x of jobs) qRefresh.push(x.j);
-  return jobs.length;
+  jobs.sort((a, b) => a[0] - b[0]);
+  if (jobs.length > QUEUE_MAX) c.queueDropped += jobs.length - QUEUE_MAX;
+  const n = Math.min(jobs.length, QUEUE_MAX);
+  for (let i = 0; i < n; i++) { const [, g, t] = jobs[i]; qRefresh.push({ kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l }); }
+  return n;
 }
 
 function buildQueues() {
   if (DO_REFRESH && TOP_N > 0 && S.meta.topIdx !== cur()) { backfillTrophies(); S.meta.topIdx = cur(); }
   // players that still need a profile (seeds first)
-  const tags = Object.keys(S.players);
-  for (const t of tags) if (S.players[t].sd) enqueueProfile(t);
+  for (const t in S.players) if (S.players[t].sd) enqueueProfile(t);
   // Weighted round-robin across leagues (was: all PROFILE_FIRST players, then everyone else). A profile that finds a group registers up to 100 players of that league,
   // so every league needs profiles from the start of the week or the lower leagues (Electro 32 and below) get no stats until L2/L3 are done (~2 days).
   // PROFILE_FIRST leagues get PROFILE_WEIGHT slots per cycle, every other league 1.
   { const buckets = new Map();
-    for (const t of tags) { const k = S.players[t].l || '?'; if (!buckets.has(k)) buckets.set(k, []); buckets.get(k).push(t); }
+    for (const t in S.players) { const p = S.players[t]; if (!needProfile(p)) continue; const k = p.l || '?'; if (!buckets.has(k)) buckets.set(k, []); buckets.get(k).push(t); } // only players that need a profile: most of the 5M are group-member stubs that don't
     const lanes = [...buckets.entries()].map(([k, a]) => ({ a, i: 0, w: PROFILE_FIRST.includes(k) ? PROFILE_WEIGHT : 1 }));
     let left = lanes.length;
-    while (left) { left = 0; for (const L of lanes) { for (let n = 0; n < L.w && L.i < L.a.length; n++) enqueueProfile(L.a[L.i++]); if (L.i < L.a.length) left++; } }
+    while (left && qProf.size < QUEUE_MAX) { left = 0; for (const L of lanes) { for (let n = 0; n < L.w && L.i < L.a.length; n++) enqueueProfile(L.a[L.i++]); if (L.i < L.a.length) left++; } }
   }
   // groups found by a profile whose first log never ran (run ended first): nothing else would ever read them
-  for (const t of tags) { const p = S.players[t]; if (p.cg && p.cg[1] === cur()) { const g = S.groups[`${p.cg[1]}|${p.cg[0]}`]; if (g && g.l && !g.m.length) enqueueLog(cur(), g.g, t, g.l, true); } }
+  for (const t in S.players) { const p = S.players[t]; if (p.cg && p.cg[1] === cur()) { const g = S.groups[`${p.cg[1]}|${p.cg[0]}`]; if (g && g.l && !g.m.length) enqueueLog(cur(), g.g, t, g.l, true); } }
   // unfinished clans
-  for (const [t, cl] of Object.entries(S.clans)) {
-    if (!cl.ts && !cl.gone && !queuedClan.has(t)) { queuedClan.add(t); (cl.src === 'found' ? qClan1 : qClan0).push(t); }
-    else if (cl.ts && !cl.gone && nowSec() - cl.ts > CLAN_TTL_HOURS * 3600) qClan2.push(t);
+  for (const t in S.clans) {
+    const cl = S.clans[t];
+    if (!cl.ts && !cl.gone && !queuedClan.has(t)) { const q = cl.src === 'found' ? qClan1 : qClan0; if (q.size >= QUEUE_MAX) c.queueDropped++; else { queuedClan.add(t); q.push(t); } }
+    else if (cl.ts && !cl.gone && nowSec() - cl.ts > CLAN_TTL_HOURS * 3600) { if (qClan2.size >= QUEUE_MAX) c.queueDropped++; else qClan2.push(t); }
   }
   // logs still missing (previous run stopped early) / due for a live refresh
   for (const g of Object.values(S.groups)) {
@@ -471,9 +484,11 @@ function buildQueues() {
 async function probeSeason() {
   const anchor = anchorSeason();
   if (S.meta.season >= anchor) return;        // stored season is already the calendar's current one
-  const probe = Object.entries(S.players).find(([, p]) => p.sd) || Object.entries(S.players).find(([, p]) => isTarget(p.l));
+  let probe = null, probe2 = null; // for...in: Object.entries(S.players) would build a multi-million pair array
+  for (const t in S.players) { const p = S.players[t]; if (p.sd) { probe = t; break; } if (!probe2 && isTarget(p.l)) probe2 = t; }
+  probe ||= probe2;
   let seen = 0;
-  if (probe) { const r = await api(`/players/${enc(probe[0])}`); seen = r?.currentLeagueSeasonId || 0; }
+  if (probe) { const r = await api(`/players/${enc(probe)}`); seen = r?.currentLeagueSeasonId || 0; }
   S.meta.season = seen || anchor;
   console.log(`ranked season: ${S.meta.season}${seen ? ' (confirmed by profile)' : ' (calendar guess)'}`);
 }
@@ -539,7 +554,8 @@ function runSummary() {
     calls: apiStats.calls, errors: apiStats.errors, counts: c, playersByLeague: byLeague,
     totals: { players: Object.keys(S.players).length, clans: Object.keys(S.clans).length, groups: Object.keys(S.groups).length, playersWithLogsThisSeason: done },
     remaining: { newLogs: qNew.size, finalLogs: qFinal.size, profiles: qProf.size, clans: qClan0.size + qClan1.size },
-    stoppedBecause: fatal ? `error: ${fatal.message}` : stopping ? 'signal' : LIMIT_CALLS && apiStats.calls >= LIMIT_CALLS ? 'call limit' : Date.now() >= deadline ? 'time budget' : 'nothing left to do',
+    memStop, heapLimitMB: Math.round(heapLimit / 1048576),
+    stoppedBecause: fatal ? `error: ${fatal.message}` : memStop ? 'memory guard' : stopping ? 'signal' : LIMIT_CALLS && apiStats.calls >= LIMIT_CALLS ? 'call limit' : Date.now() >= deadline ? 'time budget' : 'nothing left to do',
   };
 }
 
@@ -556,6 +572,14 @@ console.log(`season ${cur()} | targets ${TARGET_ALL ? 'ALL' : [...TARGETS]} | ${
 
 writeProgress('crawling');
 const ticker = setInterval(() => { progress(); writeProgress('crawling'); }, 30_000);
+// Memory guard (see MEM_STOP): two checks in a row above the threshold -> stop taking jobs; the normal shutdown below then saves and exits 0.
+const heapLimit = v8.getHeapStatistics().heap_size_limit;
+let memHigh = 0;
+const memGuard = MEM_STOP > 0 ? setInterval(() => {
+  const used = process.memoryUsage().heapUsed;
+  memHigh = used > MEM_STOP * heapLimit ? memHigh + 1 : 0;
+  if (memHigh >= 2 && !memStop) { memStop = true; stopping = true; console.warn(`memory guard: heap ${Math.round(used / 1048576)} MB is above ${Math.round(MEM_STOP * 100)}% of the ${Math.round(heapLimit / 1048576)} MB limit - no new jobs, saving and exiting`); }
+}, 5000) : null;
 const saver = setInterval(() => { try { S.save(); } catch (e) { console.warn('autosave failed', e.message); } }, SAVE_EVERY_MIN * 60_000);
 // Workers stop on their own at the deadline. If one is stuck inside a call that never returns, wait a short grace period and carry on
 // without it (its result is simply lost) instead of hanging until the job's 55 min limit cancels everything.
@@ -565,7 +589,7 @@ const giveUp = new Promise(resolve => { graceTimer = setTimeout(() => resolve('l
 const finished = await Promise.race([Promise.all(Array.from({ length: CONCURRENCY }, worker)).then(() => 'done'), giveUp]);
 clearTimeout(graceTimer);
 if (finished === 'late') console.warn(`${inflight.size} task(s) still running ${GRACE_MS / 1000}s after the deadline: abandoning them and saving what we have`);
-clearInterval(ticker); clearInterval(saver);
+clearInterval(ticker); clearInterval(saver); if (memGuard) clearInterval(memGuard);
 
 S.meta.lastRun = nowSec();
 // Last week is final once every log was re-read and nobody without an army is left to look at (nothing failed, nothing left in the queues).
