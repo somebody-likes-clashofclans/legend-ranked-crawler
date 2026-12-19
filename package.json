@@ -14,6 +14,7 @@
     "stats": "node src/status.mjs",
     "analyze": "node src/analyze.mjs",
     "leaderboard": "node src/leaderboard.mjs",
+    "bot-lists": "node src/bot-lists.mjs",
     "sync-site": "node scripts/sync-site-sources.mjs",
     "loop": "node scripts/run-loop.mjs"
   }
