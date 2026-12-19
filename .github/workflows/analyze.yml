@@ -5,6 +5,11 @@ on:
   schedule:
     - cron: '17,47 * * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Also re-analyse last week, even if it is final and was already analysed from the same data and code'
+        type: boolean
+        default: false
 permissions:
   contents: write
   actions: read
@@ -27,7 +32,7 @@ jobs:
     needs: guard
     if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     concurrency:
       group: analyze-legend-ranked
       cancel-in-progress: false
@@ -39,22 +44,37 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/data-restore.sh
-      - name: Analyze (this and last week)
-        timeout-minutes: 15
+      - name: Plan (is last week final and already analysed from this data and code?)
+        id: plan
+        env:
+          DATA_DIR: data
+          ANALYZE_FORCE: ${{ inputs.force }}
+        run: |
+          s=$(node scripts/analyze-plan.mjs || true)
+          [ "$s" = latest ] || s=recent
+          echo "Analysing: $s"
+          echo "season=$s" >> "$GITHUB_OUTPUT"
+      - name: Analyze (newest week, plus last week unless it is final and unchanged)
+        timeout-minutes: 45   # 3M+ players per week: two weeks no longer fit into 15 minutes
         env:
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=8192
-        run: node src/analyze.mjs --season recent
+        run: node src/analyze.mjs --season ${{ steps.plan.outputs.season }}
+      - name: Remember what the final week was analysed from
+        continue-on-error: true   # only lets the next run skip the final week; never fails the job
+        env:
+          DATA_DIR: data
+        run: node scripts/analyze-plan.mjs --stamp ${{ steps.plan.outputs.season }}
       - name: Leaderboards (group difficulty, top lists, name search index)
         continue-on-error: true   # the main stats still get published if this step fails
-        timeout-minutes: 15
+        timeout-minutes: 25
         env:
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=8192
         run: node src/leaderboard.mjs --season recent
       - name: Bot lists (per-league benchmarks, attack / defense / group boards)
         continue-on-error: true   # the main stats still get published if this step fails
-        timeout-minutes: 15
+        timeout-minutes: 25
         env:
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=8192
