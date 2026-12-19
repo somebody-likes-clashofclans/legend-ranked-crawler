@@ -27,7 +27,7 @@ jobs:
     needs: guard
     if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     concurrency:
       group: analyze-legend-ranked
       cancel-in-progress: false
@@ -45,6 +45,13 @@ jobs:
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=8192
         run: node src/analyze.mjs --season recent
+      - name: Leaderboards (group difficulty, top lists, name search index)
+        continue-on-error: true   # the main stats still get published if this step fails
+        timeout-minutes: 15
+        env:
+          DATA_DIR: data
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: node src/leaderboard.mjs --season recent
       - name: Drop stats of weeks that were pruned from weeks/
         run: |
           for d in data/stats/*/; do

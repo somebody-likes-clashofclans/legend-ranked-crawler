@@ -13,6 +13,7 @@
     "seed": "node src/seed.mjs",
     "stats": "node src/status.mjs",
     "analyze": "node src/analyze.mjs",
+    "leaderboard": "node src/leaderboard.mjs",
     "sync-site": "node scripts/sync-site-sources.mjs",
     "loop": "node scripts/run-loop.mjs"
   }
