@@ -72,7 +72,7 @@ jobs:
           MAX_RPS: ${{ vars.MAX_RPS || '20' }}
           KEEP_WEEKS: ${{ vars.KEEP_WEEKS || '6' }}
           DATA_DIR: data
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=8192
         run: node src/crawl.mjs
       - name: Publish the crawl state (single-commit branch, history never grows)
         if: always()
