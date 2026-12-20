@@ -6,6 +6,10 @@
 //   data/stats/<season>/leaderboards/<scope>/<metric>.json  top LEADERBOARD_TOP (default 500) qualified players of one metric in one scope
 //       scope  = all | <league code, e.g. L2, electro-33> | th<N>
 //       metric = attack stars most3 defense zero offtr deftr global
+//   data/stats/<season>/boards/index.json                   one full league board per town hall: which th<N> boards exist and how many players each has
+//   data/stats/<season>/boards/th<N>.json.gz                EVERY analysed player of town hall N (not just the top ${TOP}), already sorted: higher league first, then trophies.
+//                                                           { schema, season, th, generatedAt, total, cols, leagues: { code: name }, rows: [[tag, name, trophies, leagueCode, attacks, defenses, clan], ...] }
+//                                                           This is what the website's town hall leaderboard pages read.
 //   data/stats/<season>/leaderboards/<league>/groups.json   hardest and easiest ranked groups of the league (group difficulty)
 //   data/stats/<season>/names/<key>.json.gz                 name search index: players whose name starts with the 2-character key
 //   data/stats/<season>/players/<xx>.json.gz                the SAME player files, with a `group` field added to every record:
@@ -105,7 +109,7 @@ const rowOf = (pos, rec) => ({ r: pos, tag: rec.tag, name: rec.name, th: rec.th 
 function processSeason(season) {
   const out = path.join(DATA_DIR, 'stats', String(season));
   const lbDir = path.join(out, 'leaderboards');
-  fs.rmSync(lbDir, { recursive: true, force: true }); fs.rmSync(path.join(out, 'names'), { recursive: true, force: true });
+  fs.rmSync(lbDir, { recursive: true, force: true }); fs.rmSync(path.join(out, 'names'), { recursive: true, force: true }); fs.rmSync(path.join(out, 'boards'), { recursive: true, force: true });
   const { groups, memberOf } = readGroups(season);
   const sortedGroups = rankGroups(groups);
   console.log(`[leaderboard] ${season}: ${groups.length} groups (${[...sortedGroups].map(([l, a]) => `${l} ${a.length}`).join(', ')})`);
@@ -113,6 +117,8 @@ function processSeason(season) {
   const lists = new Map();           // "scope|metric" -> { total, rows: [[pos, row]] }
   const names = new Map();           // name key -> entries
   const leagues = new Map();         // league code -> { name, lid, players }
+  const boards = new Map();          // town hall -> [[tag, name, trophies, league code, attacks, defenses, clan]]  (every analysed player, see boards/th<N>.json.gz)
+  const boardLeagues = {};           // league code -> display name, for the leagues that appear on a board
   let players = 0, withGroup = 0;
   const pdir = path.join(out, 'players');
   for (const f of fs.readdirSync(pdir).filter(f => f.endsWith('.json.gz'))) {
@@ -132,6 +138,10 @@ function processSeason(season) {
         const L = lists.get(key) || lists.set(key, { total: r[1], rows: [] }).get(key);
         L.rows.push(rowOf(r[0], rec));
       }
+      if (rec.l && rec.th >= MIN_TH && analyzeLeague(rec.l)) {
+        (boards.get(rec.th) || boards.set(rec.th, []).get(rec.th)).push([tag, rec.name, rec.tr || 0, rec.l, rec.na || 0, rec.nd || 0, rec.cn || null]);
+        boardLeagues[rec.l] ||= rec.ln || rec.l;
+      }
       if (rec.l) {
         const k = nameKey(rec.name);
         (names.get(k) || names.set(k, []).get(k)).push([rec.name, tag, rec.l, rec.th || 0, rec.tr || 0]);
@@ -149,6 +159,15 @@ function processSeason(season) {
     writeJson(path.join(lbDir, scope, `${metric}.json`), { schema: 1, season, scope, metric, total: L.total, top: TOP, rows: L.rows });
     (scopes[scope] ||= { metrics: [] }).metrics.push(metric);
   }
+  // one full board per town hall: higher league first, then trophies (the website pages through it and searches it)
+  const bdir = path.join(out, 'boards'), bnow = new Date().toISOString(), BOARD_COLS = ['tag', 'name', 'trophies', 'league', 'attacks', 'defenses', 'clan'], boardScopes = {};
+  for (const [th, rows] of boards) {
+    rows.sort((a, b) => leagueId(b[3]) - leagueId(a[3]) || b[2] - a[2] || (a[0] < b[0] ? -1 : 1));
+    const used = {}; for (const r of rows) used[r[3]] = boardLeagues[r[3]];
+    writeGz(path.join(bdir, 'th' + th + '.json.gz'), { schema: 1, season, th, generatedAt: bnow, total: rows.length, cols: BOARD_COLS, leagues: used, rows });
+    boardScopes['th' + th] = rows.length;
+  }
+  if (boards.size) writeJson(path.join(bdir, 'index.json'), { schema: 1, season, generatedAt: bnow, cols: BOARD_COLS, scopes: boardScopes });
   // group difficulty per league
   const slim = (g, i) => ({ r: g.rank[0], id: g.id, n: g.n, avgTr: g.avgTr, medTr: g.medTr, maxTr: g.maxTr, avgTh: g.avgTh, thKnown: g.thKnown });
   for (const [lg, idx] of sortedGroups) {
@@ -168,7 +187,7 @@ function processSeason(season) {
     arr.sort((a, b) => leagueId(b[2]) - leagueId(a[2]) || b[4] - a[4] || (a[1] < b[1] ? -1 : 1));
     writeGz(path.join(out, 'names', `${k}.json.gz`), arr);
   }
-  console.log(`[leaderboard] ${season}: ${players} players, ${lists.size} leaderboards, ${names.size} name buckets -> ${lbDir}`);
+  console.log(`[leaderboard] ${season}: ${players} players, ${lists.size} leaderboards, ${boards.size} town hall boards, ${names.size} name buckets -> ${lbDir}`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) for (const s of seasonsToDo()) processSeason(s);

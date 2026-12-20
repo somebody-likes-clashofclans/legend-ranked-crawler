@@ -99,6 +99,15 @@ Same outputs as coc-leaderboard's `analyze-ranked.js`, written to `data/stats/<s
 | `summary.json`, `meta.json`, `current.json` | all totals, definitions, pointer to the newest week |
 
 Scopes: `all`, `L2`, `L3` and one per town hall (`th17`, ...). Ranking metrics and minimums (10 attacks / 10 defenses) are the same as the old repo: 3★ rate uses the Wilson lower bound so small samples don't win.
+### Town hall leaderboards (`npm run leaderboard`, runs after analyze)
+
+Besides the top-500 metric lists in `stats/<season>/leaderboards/`, `src/leaderboard.mjs` publishes one **full league board per town hall** that the website reads:
+
+* `stats/<season>/boards/index.json`: `{ season, generatedAt, cols, scopes: { th17: <players>, ... } }`, the boards that exist for that week.
+* `stats/<season>/boards/th<N>.json.gz`: every analysed player of town hall N, sorted higher league first, then trophies. `rows` are `[tag, name, trophies, leagueCode, attacks, defenses, clan]` (see `cols`); `leagues` maps each league code to its display name.
+
+Only the leagues the crawler targets (`TARGET_LEAGUES` / `ANALYZE_LEAGUES`) and town halls from TH7 up appear, so the boards are exactly as wide as the crawl: with the default Dragon 28 - Legend II/III targets that is TH13 and up. Widen `TARGET_LEAGUES` (or use `ALL`) to get boards for the lower town halls.
+
 Armies are decoded with the website's own `armyids.js` / `army.js` / `stats.js` (copies in `vendor/`, refreshed from `https://legendstats.pages.dev/` by `npm run sync-site`, override with `SITE_BASE_URL`).
 
 **Army statistics are an approximation.** Each player has one army (their newest ranked attack), so a player counts once for usage, and their whole-week offense (attacks, stars, 3★) is credited to that army.
