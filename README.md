@@ -104,7 +104,9 @@ Scopes: `all`, `L2`, `L3` and one per town hall (`th17`, ...). Ranking metrics a
 Besides the top-500 metric lists in `stats/<season>/leaderboards/`, `src/leaderboard.mjs` publishes one **full league board per town hall** that the website reads:
 
 * `stats/<season>/boards/index.json`: `{ season, generatedAt, cols, scopes: { th17: <players>, ... } }`, the boards that exist for that week.
-* `stats/<season>/boards/th<N>.json.gz`: every analysed player of town hall N, sorted higher league first, then trophies. `rows` are `[tag, name, trophies, leagueCode, attacks, defenses, clan]` (see `cols`); `leagues` maps each league code to its display name.
+* `stats/<season>/boards/th<N>.json.gz`: the top 10,000 (`BOARD_TOP`) analysed players of town hall N, sorted higher league first, then trophies; `all` is how many players were analysed. `rows` are `[tag, name, trophies, leagueCode, attacks, defenses, clan]` (see `cols`); `leagues` maps each league code to its display name.
+
+**Town hall check** (`verify-th.yml`, every 2 hours, `npm run verify-th`): players upgrade their town hall mid-week but the crawl reads a profile once, so this re-reads the profile of every player on the boards (stalest first, `VERIFY_HOURS` 4, 25 min budget, `MAX_RPS` 10) and stores the result in `verify/th.json` on `crawl-data`. `npm run analyze` takes the higher of the crawled and the verified town hall for the week in progress, so an upgraded player moves to the right board on the next analyze run.
 
 Only the leagues the crawler targets (`TARGET_LEAGUES` / `ANALYZE_LEAGUES`) and town halls from TH7 up appear, so the boards are exactly as wide as the crawl: with the default Dragon 28 - Legend II/III targets that is TH13 and up. Widen `TARGET_LEAGUES` (or use `ALL`) to get boards for the lower town halls.
 

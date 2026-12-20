@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
-import { env, DEFAULT_LEAGUES, DATA_DIR, paths, readGz, writeJson, writeGz, iso, SEASON_SECONDS } from './lib.mjs';
+import { env, DEFAULT_LEAGUES, DATA_DIR, paths, readGz, readJson, writeJson, writeGz, iso, SEASON_SECONDS } from './lib.mjs';
 import { CLASSIFIER_PATCH } from './classifier-patch.mjs';
 
 const args = process.argv.slice(2);
@@ -188,7 +188,10 @@ const tops = L => Object.fromEntries([['attack', 'attack'], ['stars', 'stars'], 
   .map(([k, m]) => [k, (L[m] || []).slice(0, TOP_N).map(topRow)]));
 
 // ---------- one season ----------
+// Town halls re-read by `npm run verify-th`: players upgrade mid-week, the crawl reads a profile once. Only applies to the week still in progress.
+const VERIFIED_TH = readJson(path.join(DATA_DIR, 'verify', 'th.json'), null)?.players || {};
 function processSeason(season, SITE) {
+  const liveWeek = Date.now() / 1000 < season + SEASON_SECONDS;
   const dir = path.join(paths.weeksDir, String(season), 'groups');
   if (!fs.existsSync(dir)) { console.log(`[analyze] ${season}: no data`); return null; }
   const out = path.join(DATA_DIR, 'stats', String(season));
@@ -210,7 +213,7 @@ function processSeason(season, SITE) {
     for (const [tag, rec] of Object.entries(g.p)) {
       if (seen.has(tag)) continue; seen.add(tag);
       const l = rec.l || g.league || null;
-      const th = rec.th || 0;
+      const th = liveWeek ? Math.max(rec.th || 0, VERIFIED_TH[tag]?.[0] || 0) : rec.th || 0;
       const targets = [SC.all]; if (l) targets.push(SC[l] ||= mkScope()); if (th >= MIN_TH) targets.push(getTh(th));
       const o = rec.o || [0, 0, 0, 0, 0, 0, 0], d = rec.d || [0, 0, 0, 0, 0, 0, 0];
       const row = {

@@ -7,8 +7,8 @@
 //       scope  = all | <league code, e.g. L2, electro-33> | th<N>
 //       metric = attack stars most3 defense zero offtr deftr global
 //   data/stats/<season>/boards/index.json                   one full league board per town hall: which th<N> boards exist and how many players each has
-//   data/stats/<season>/boards/th<N>.json.gz                EVERY analysed player of town hall N (not just the top ${TOP}), already sorted: higher league first, then trophies.
-//                                                           { schema, season, th, generatedAt, total, cols, leagues: { code: name }, rows: [[tag, name, trophies, leagueCode, attacks, defenses, clan], ...] }
+//   data/stats/<season>/boards/th<N>.json.gz                the top BOARD_TOP (10,000) analysed players of town hall N, already sorted: higher league first, then trophies.
+//                                                           { schema, season, th, generatedAt, total (rows kept), all (players analysed), top, cols, leagues: { code: name }, rows: [[tag, name, trophies, leagueCode, attacks, defenses, clan], ...] }
 //                                                           This is what the website's town hall leaderboard pages read.
 //   data/stats/<season>/leaderboards/<league>/groups.json   hardest and easiest ranked groups of the league (group difficulty)
 //   data/stats/<season>/names/<key>.json.gz                 name search index: players whose name starts with the 2-character key
@@ -26,6 +26,7 @@ const args = process.argv.slice(2);
 const opt = (n, d) => { const i = args.indexOf('--' + n); return i >= 0 ? args[i + 1] : d; };
 const want = opt('season', 'recent');
 const TOP = Number(env.LEADERBOARD_TOP || 500);
+const BOARD_TOP = Number(env.BOARD_TOP || 10000);   // players kept on each town hall board (every town hall, TH18 and TH19 included)
 const MIN_GROUP = 90;        // a group needs this many members with known trophies to be ranked for difficulty
 const MIN_TH = 7;            // same town hall floor as analyze.mjs
 const METRICS = ['attack', 'stars', 'most3', 'defense', 'zero', 'offtr', 'deftr', 'global'];
@@ -163,8 +164,9 @@ function processSeason(season) {
   const bdir = path.join(out, 'boards'), bnow = new Date().toISOString(), BOARD_COLS = ['tag', 'name', 'trophies', 'league', 'attacks', 'defenses', 'clan'], boardScopes = {};
   for (const [th, rows] of boards) {
     rows.sort((a, b) => leagueId(b[3]) - leagueId(a[3]) || b[2] - a[2] || (a[0] < b[0] ? -1 : 1));
+    const all = rows.length; rows.length = Math.min(all, BOARD_TOP);
     const used = {}; for (const r of rows) used[r[3]] = boardLeagues[r[3]];
-    writeGz(path.join(bdir, 'th' + th + '.json.gz'), { schema: 1, season, th, generatedAt: bnow, total: rows.length, cols: BOARD_COLS, leagues: used, rows });
+    writeGz(path.join(bdir, 'th' + th + '.json.gz'), { schema: 1, season, th, generatedAt: bnow, total: rows.length, all, top: BOARD_TOP, cols: BOARD_COLS, leagues: used, rows });
     boardScopes['th' + th] = rows.length;
   }
   if (boards.size) writeJson(path.join(bdir, 'index.json'), { schema: 1, season, generatedAt: bnow, cols: BOARD_COLS, scopes: boardScopes });

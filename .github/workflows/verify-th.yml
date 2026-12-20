@@ -1,0 +1,48 @@
+name: verify-townhalls-legend-ranked   # re-reads the profile of every player on the town hall boards: upgraded town halls move to the right board
+on:
+  schedule:
+    - cron: '41 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Time budget in minutes'
+        default: '25'
+permissions:
+  contents: write
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: verify-townhalls-legend-ranked   # writes only data/verify/, so it can run next to the crawl and analyze workflows
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Check the CoC API key secret exists
+        env:
+          KEY: ${{ secrets.COC_API_KEY_RANKED || secrets.COC_API_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then echo "::error::Missing secret COC_API_KEY (or COC_API_KEY_RANKED)."; exit 1; fi
+      - name: Restore previous data (branch 'crawl-data')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/data-restore.sh
+      - name: Verify town halls
+        timeout-minutes: 35
+        env:
+          COC_API_KEY: ${{ secrets.COC_API_KEY }}
+          COC_API_KEY_RANKED: ${{ secrets.COC_API_KEY_RANKED }}
+          COC_API_BASE: ${{ vars.COC_API_BASE || 'https://cocproxy.royaleapi.dev/v1' }}
+          MAX_RPS: ${{ vars.VERIFY_RPS || '10' }}
+          MAX_MINUTES: ${{ github.event.inputs.minutes || '25' }}
+          DATA_DIR: data
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: node src/verify-th.mjs
+      - name: Publish the verified town halls (single-commit branch, history never grows)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/data-publish.sh verify
