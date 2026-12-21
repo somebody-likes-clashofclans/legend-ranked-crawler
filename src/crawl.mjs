@@ -51,6 +51,11 @@ const GROUP_SHARE = Math.min(1, Math.max(0, Number(env.GROUP_SHARE ?? 0.85))); /
 // afterwards on a best-effort basis (qFinalLow) and no longer keep the whole week from ever being marked final (that is why finalize runs never finished).
 const FINAL_LEAGUES = new Set(String(env.FINAL_LEAGUES ?? 'L2,L3').split(',').map(x => x.trim()).filter(Boolean).map(x => (/^l[123]$/i.test(x) ? x.toUpperCase() : x.toLowerCase())));
 const isFinalLeague = l => FINAL_LEAGUES.has(l);
+// Finalizing = ONE call per group (every group of the finished week: re-reads all 100 members' final trophies for the cutoff stats) + a per-player log re-read
+// ONLY for the top FINAL_TOP_N players per league by offense trophies and by defense trophies (the ones the attack / defense rankings show). 0 = re-read everyone (old behavior).
+const FINAL_TOP_N = Number(env.FINAL_TOP_N ?? 5000);
+const FINAL_TOP_LEAGUES = new Set(String(env.FINAL_TOP_LEAGUES || [...FINAL_LEAGUES].join(',')).split(',').map(x => x.trim()).filter(Boolean).map(x => (/^l[123]$/i.test(x) ? x.toUpperCase() : x.toLowerCase())));
+let finalTop = FINAL_TOP_N > 0 ? new Set() : null; // tags allowed a final per-player log read (null = everyone)
 const NO_GROUP_AFTER_HOURS = Number(env.NO_GROUP_AFTER_HOURS ?? 6); // a ranked player with no ranked group this long into the week isn't in one: stop re-profiling them until next week
 // Discovery share: logs of new groups (~100 calls each) used to outrank every profile, so a crawl run found only ~100 new groups and most of the
 // league population was never reached. Now this fraction of tasks goes to profiles first (each profile finds up to one whole group of 100 players).
@@ -119,6 +124,7 @@ function enqueueLog(season, group, tag, league, first = false) {
   if (season === cur()) kind = 'new';
   else if (season === prev() && (FINALIZE || CRAWL_PREVIOUS)) kind = 'final';
   if (!kind || !logWanted(kind, season, tag)) return;
+  if (kind === 'final' && finalTop && !finalTop.has(tag)) return; // finalizing: only the top players per league get their own log re-read (groups are swept separately)
   const q = kind === 'new' ? (first ? qFirst : qNew) : isFinalLeague(league) ? qFinal : qFinalLow;
   if (q !== qFirst && q.size >= QUEUE_MAX) { c.queueDropped++; return; } // qFirst is tiny (one entry per group found by a profile) and must never be dropped
   queuedLog.add(k);
@@ -399,6 +405,23 @@ function fillTop() { // queue the priority players whose log is older than TOP_R
 }
 const topDue = j => { const lt = S.players[j.tag]?.lt?.[j.season]; return !!lt && lt < nowSec() - TOP_REFRESH_MIN * 60 && lt < j.season + SEASON_SECONDS; };
 
+// The finished week's top FINAL_TOP_N players per league by offense trophies and by defense trophies. Read from the stored group files of that week:
+// the live player records (p.ot / p.dt) already hold the NEW week once refresh runs started after the rollover.
+function computeFinalTop() {
+  const by = new Map();
+  for (const g of Object.values(S.groups)) {
+    if (g.s !== prev() || !FINAL_TOP_LEAGUES.has(g.l)) continue;
+    const gf = readGz(paths.groupFile(g.s, g.g), null); if (!gf) continue;
+    let arr = by.get(g.l); if (!arr) by.set(g.l, arr = []);
+    for (const [t, r] of Object.entries(gf.p || {})) if (r.o && r.d) arr.push([t, r.o[6] || 0, r.d[6] || 0]);
+  }
+  for (const [lg, arr] of by) {
+    const before = finalTop.size;
+    for (const f of [1, 2]) { arr.sort((a, b) => b[f] - a[f]); for (let i = 0; i < Math.min(FINAL_TOP_N, arr.length); i++) finalTop.add(arr[i][0]); }
+    console.log(`final top ${lg}: ${arr.length} players with a log, ${finalTop.size - before} selected (top ${FINAL_TOP_N} by offense or defense trophies)`);
+  }
+}
+
 // ---- final group sweep: for last week's groups of the FINAL leagues not read since the week ended, ONE call (stalest member) re-reads all 100 members' final trophies ----
 const finalGrpDue = j => { const g = S.groups[`${j.season}|${j.group}`]; return !!g && j.season === prev() && (g.ts || 0) < j.season + SEASON_SECONDS; };
 function fillFinalGroups() {
@@ -449,6 +472,7 @@ function topUpRefresh() {
 }
 
 function buildQueues() {
+  if (DO_FINAL && FINAL_TOP_N > 0 && finalPending()) computeFinalTop();
   if (DO_REFRESH && TOP_N > 0 && S.meta.topIdx !== cur()) { backfillTrophies(); S.meta.topIdx = cur(); }
   // players that still need a profile (seeds first)
   for (const t in S.players) if (S.players[t].sd) enqueueProfile(t);
@@ -473,13 +497,14 @@ function buildQueues() {
   for (const g of Object.values(S.groups)) {
     if (g.s !== cur() && g.s !== prev()) continue;
     if (!g.l && !CRAWL_PREVIOUS) continue;
+    if (g.s === prev() && finalTop && !FINAL_TOP_LEAGUES.has(g.l)) continue; // last week's other leagues: group sweep only, no per-player reads
     for (const t of g.m) {
       enqueueLog(g.s, g.g, t, g.l);
-      if (ARMIES && g.s === prev() && isFinalLeague(g.l) && finalPending() && armySweepOpen() && S.players[t]?.lt?.[g.s] >= g.s + SEASON_SECONDS) qArmy.push({ season: g.s, group: g.g, tag: t, league: g.l });
+      if (ARMIES && g.s === prev() && isFinalLeague(g.l) && (!finalTop || finalTop.has(t)) && finalPending() && armySweepOpen() && S.players[t]?.lt?.[g.s] >= g.s + SEASON_SECONDS) qArmy.push({ season: g.s, group: g.g, tag: t, league: g.l });
     }
   }
   if (DO_REFRESH) topUpRefresh();
-  if (DO_FINAL && finalPending()) console.log(`final sweep: ${fillFinalGroups()} groups to re-read once | per-player logs queued: ${qFinal.size} in ${[...FINAL_LEAGUES]}, ${qFinalLow.size} in other leagues (best effort) | army sweep ${qArmy.size}`);
+  if (DO_FINAL && finalPending()) console.log(`final sweep: ${fillFinalGroups()} groups to re-read once | top players selected: ${finalTop ? finalTop.size : 'all'} | per-player logs queued: ${qFinal.size} in ${[...FINAL_LEAGUES]}, ${qFinalLow.size} in other leagues (best effort) | army sweep ${qArmy.size}`);
 }
 
 // The current ranked season id comes from the game (one profile call), not from arithmetic: only when no profile is

@@ -1,4 +1,4 @@
-name: finalize-legend-ranked   # final sweep of the ranked week that just ended (armies of everyone who has none), then marks the week final
+name: finalize-legend-ranked   # final sweep of the ranked week that just ended (one call per group + logs/armies of the top players), then marks the week final
 on:
   # Started by the Discord bot every 15 min from Monday 05:00 UTC (the week's end) until stats/final.json has that week.
   # The cron is only the fallback for when the bot is offline. With nothing left to do the run ends within a minute.
@@ -60,6 +60,7 @@ jobs:
           MAX_MINUTES: ${{ github.event.inputs.minutes || '25' }}
           MAX_RPS: ${{ vars.MAX_RPS || '20' }}
           KEEP_WEEKS: ${{ vars.KEEP_WEEKS || '6' }}
+          FINAL_TOP_N: ${{ vars.FINAL_TOP_N || '5000' }}   # per-player re-reads only for the top N per league (by offense / defense trophies); every group still gets its one call
           SAVE_EVERY_MIN: 12    # every save blocks ~2.5 min with this state size
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=8192

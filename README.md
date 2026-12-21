@@ -130,8 +130,8 @@ Players who switch armies during the week blur this. Not available because the l
 
 When the ranked week ends (Monday 05:00 UTC, i.e. Sunday 9 pm PST / 10 pm PDT in Los Angeles) the next crawl run switches to **finalizing** before it does anything else:
 
-1. every group of the finished week is re-read once, so the stored logs are complete;
-2. **everyone who still has no army** gets a last look at their battle log. Only ranked attacks made *inside the finished week* count, because the log already holds attacks of the new week (the sweep runs for `FINAL_WINDOW_HOURS`, default 24, after the week ended; after that the old battle logs no longer hold that week);
+1. every group of the finished week is re-read once (**one call per group**: all 100 members' final trophies, which is all the cutoff stats need);
+2. only the **top `FINAL_TOP_N` (5000) players per league** (`FINAL_TOP_LEAGUES`, default L2,L3), ranked by offense trophies and by defense trophies of that week, get their own log re-read so their attacks / defenses are final. Everyone else keeps the logs of the live crawl. Of those players, **everyone who still has no army** gets a last look at their battle log. Only ranked attacks made *inside the finished week* count, because the log already holds attacks of the new week (the sweep runs for `FINAL_WINDOW_HOURS`, default 24, after the week ended; after that the old battle logs no longer hold that week);
 3. when nothing is left (and nothing failed) the crawler writes `finalSeason` / `finalAt` to `state/meta.json`. The analysis then marks that week `final: true` in `stats/<season>/meta.json` and `report.md`, writes `stats/final.json` (pointer to the newest final week) and the workflow publishes the week once as the branch `final-<season>`.
 
 The hourly runs continue the sweep until it is complete, so a big week simply finishes over a few runs. The new week's logs start right after.
@@ -152,6 +152,8 @@ The hourly runs continue the sweep until it is complete, so a big week simply fi
 | `CLAN_TTL_HOURS` | 168 | re-scan clans after this long |
 | `CRAWL_PREVIOUS` | 0 | also crawl previous-week groups |
 | `FINALIZE` | 1 | final re-read of last week after rollover |
+| `FINAL_TOP_N` | 5000 | finalize: per-player log re-reads for the top N per league by offense and by defense trophies (0 = everyone, the old slow behavior) |
+| `FINAL_TOP_LEAGUES` | `FINAL_LEAGUES` (L2,L3) | leagues that get the top-N player re-reads |
 | `FINAL_WINDOW_HOURS` | 24 | how long after a week ended the no-army sweep still runs |
 | `KEEP_WEEKS` | 0 (all) | delete older weeks |
 | `MAX_CALLS` | 0 | stop after N calls (test runs) |
