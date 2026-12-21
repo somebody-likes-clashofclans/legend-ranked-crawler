@@ -55,8 +55,8 @@ const pct = (a, b) => (b ? +(100 * a / b).toFixed(1) : 0);
 // because trophy cutoffs of different league tiers can't be averaged together.
 const ZONE_PCT = {
   L2: { promote: 3, demote: 15 }, L3: { promote: 5, demote: 15 },
-  'electro-33': { promote: 15, demote: 15 }, 'electro-32': { promote: 20, demote: 15 }, 'electro-31': { promote: 20, demote: 15 },
-  'dragon-30': { promote: 25, demote: 15 }, 'dragon-29': { promote: 25, demote: 15 }, 'dragon-28': { promote: 30, demote: 15 },
+  'electro-33': { promote: 15, demote: 15 }, 'electro-32': { promote: 20, demote: 20 }, 'electro-31': { promote: 20, demote: 20 },
+  'dragon-30': { promote: 20, demote: 20 }, 'dragon-29': { promote: 20, demote: 20 }, 'dragon-28': { promote: 25, demote: 20 },
 };
 const LEGEND_LEAGUES = new Set(['L2', 'L3']);
 const GROUP_SIZE = 100;
@@ -204,7 +204,8 @@ function processSeason(season, SITE) {
   // (live week: last CUTOFF_MAX_AGE_HOURS; ended week: read after it ended), unless a league has too few of those.
   const FRESH = { all: mkCut(), L2: mkCut(), L3: mkCut() };
   const freshAfter = liveWeek ? Date.now() / 1000 - (Number(env.CUTOFF_MAX_AGE_HOURS) || 3) * 3600 : season + SEASON_SECONDS;
-  const pickCuts = k => ((FRESH[k]?.groups || 0) >= (CUTS[k]?.groups || 0) * 0.25 && FRESH[k]?.groups ? FRESH : CUTS);
+  // Ended week: mid-week reads are far too low, so groups read after it ended win once there are 50 of them.
+  const pickCuts = k => { const f = FRESH[k]?.groups || 0; return f && (f >= (CUTS[k]?.groups || 0) * 0.25 || (!liveWeek && f >= 50)) ? FRESH : CUTS; };
   const getTh = n => SC['th' + n] || (SC['th' + n] = mkScope());
   const rows = [], seen = new Set();
   const infoCache = new Map();
