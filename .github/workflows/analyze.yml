@@ -66,6 +66,7 @@ jobs:
           DATA_DIR: data
         run: node scripts/analyze-plan.mjs --stamp ${{ steps.plan.outputs.season }}
       - name: Leaderboards (group difficulty, top lists, name search index)
+        id: lb
         continue-on-error: true   # the main stats still get published if this step fails
         timeout-minutes: 25
         env:
@@ -73,19 +74,21 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=8192
         run: node src/leaderboard.mjs --season recent
       - name: Bot lists (per-league benchmarks, attack / defense / group boards)
+        id: bl
         continue-on-error: true   # the main stats still get published if this step fails
         timeout-minutes: 25
         env:
           DATA_DIR: data
           NODE_OPTIONS: --max-old-space-size=8192
         run: node src/bot-lists.mjs --season recent
-      - name: Drop stats of weeks that were pruned from weeks/
-        run: |
-          for d in data/stats/*/; do
-            [ -d "$d" ] || continue
-            w=$(basename "$d")
-            [ -d "data/weeks/$w" ] || { echo "removing stats/$w (no data/weeks/$w)"; rm -rf "$d"; }
-          done
+      - name: Archive finished weeks (keep the stats JSONs forever, drop per-player data)
+        if: steps.lb.outcome == 'success' && steps.bl.outcome == 'success'   # the final week needs its leaderboards and bot lists built first
+        continue-on-error: true   # the stats still get published if this step fails; the crawl workflows delete weeks/<season> only once archived.json exists
+        timeout-minutes: 20
+        env:
+          DATA_DIR: data
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: node scripts/archive-weeks.mjs
       - name: Publish the stats (single-commit branch, history never grows)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

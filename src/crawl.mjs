@@ -12,7 +12,7 @@
 //   4 clan scans (finds new players)    5 live refresh of this week's logs / old clans
 import fs from 'node:fs';
 import v8 from 'node:v8';
-import { env, nowSec, norm, enc, sleep, leagueCode, isLegendTier, DEFAULT_LEAGUES, leagueOf, readTagFile, parseTags, readJson, writeJson, readGz, paths, SEASON_SECONDS, DATA_DIR } from './lib.mjs';
+import { env, nowSec, norm, enc, sleep, leagueCode, isLegendTier, DEFAULT_LEAGUES, leagueOf, readTagFile, parseTags, readJson, writeJson, readGz, paths, SEASON_SECONDS, DATA_DIR, isArchived } from './lib.mjs';
 import { api, apiStats, API_KEY, API_BASE } from './api.mjs';
 import { Store } from './store.mjs';
 
@@ -521,6 +521,24 @@ async function probeSeason() {
   console.log(`ranked season: ${S.meta.season}${seen ? ' (confirmed by profile)' : ' (calendar guess)'}`);
 }
 
+// ---------- archived weeks ----------
+// When a week is over and its stats are final, the analyze workflow saves the stats JSONs and writes stats/<season>/archived.json (scripts/archive-weeks.mjs).
+// This workflow owns weeks/, so it deletes the raw data of every archived week (the next publish removes it from the crawl-data branch) and forgets its groups.
+// Runs at the start, before anything is read or written, so no cached group file can bring a deleted week back.
+function dropArchivedWeeks() {
+  if (!fs.existsSync(paths.weeksDir)) return;
+  const dropped = [];
+  for (const d of fs.readdirSync(paths.weeksDir).filter(d => /^\d+$/.test(d))) {
+    const s = Number(d);
+    if (s >= cur() || !isArchived(s)) continue;                 // never the running week; only weeks whose stats are saved
+    fs.rmSync(paths.weekDir(s), { recursive: true, force: true });
+    fs.rmSync(paths.exportDir(s), { recursive: true, force: true });
+    dropped.push(s);
+  }
+  for (const k of Object.keys(S.groups)) { const s = S.groups[k].s; if (s < cur() && isArchived(s)) delete S.groups[k]; }
+  if (dropped.length) console.log(`archived weeks: raw data deleted for ${dropped.join(', ')} (their stats JSONs are kept)`);
+}
+
 // ---------- run ----------
 async function worker() {
   while (!stopping && !fatal && Date.now() < deadline) {
@@ -594,6 +612,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { console.log(`${
 { let n = 0; for (const p of Object.values(S.players)) if (p.l === 'other') { p.l = p.ln ? leagueCode({ name: p.ln }) : undefined; n++; } if (n) console.log(`migrated ${n} players filed as 'other' to per-league codes`); }
 await loadSeeds();
 await probeSeason();
+dropArchivedWeeks();
 buildQueues();
 console.log(`season ${cur()} | targets ${TARGET_ALL ? 'ALL' : [...TARGETS]} | ${Object.keys(S.players).length} known players, ${Object.keys(S.clans).length} clans, ${Object.keys(S.groups).length} groups | ` +
   `queued: logs ${qNew.size + qFinal.size}, profiles ${qProf.size}, clans ${qClan0.size + qClan1.size} | mode ${MODE} | budget ${MAX_MINUTES} min @ ${env.MAX_RPS ?? 20} rps`);

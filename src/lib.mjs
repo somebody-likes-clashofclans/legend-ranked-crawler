@@ -115,3 +115,8 @@ export const paths = {
 };
 
 export const iso = s => (s ? new Date(s * 1000).toISOString().replace('.000Z', 'Z') : '');
+
+// A week is archived once its stats are final and saved (stats/<season>/archived.json, written by scripts/archive-weeks.mjs): its raw data
+// (weeks/<season>, stats/<season>/players, names) is deleted and the week is never read or analysed again. The stats JSONs are never deleted.
+export const archivedMarker = season => path.join(DATA_DIR, 'stats', String(season), 'archived.json');
+export const isArchived = season => fs.existsSync(archivedMarker(season));

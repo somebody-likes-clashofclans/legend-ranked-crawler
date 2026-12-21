@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
-import { env, DEFAULT_LEAGUES, DATA_DIR, paths, readGz, readJson, writeJson, writeGz, iso, SEASON_SECONDS } from './lib.mjs';
+import { env, DEFAULT_LEAGUES, DATA_DIR, paths, readGz, readJson, writeJson, writeGz, iso, SEASON_SECONDS, isArchived } from './lib.mjs';
 import { CLASSIFIER_PATCH } from './classifier-patch.mjs';
 import { publishPromotions } from './promotions.mjs';
 
@@ -432,8 +432,8 @@ function report(season, SC, summary, rows, SITE, idName, generatedAt, poolFor) {
 
 // ---------- main ----------
 const weeks = fs.existsSync(paths.weeksDir) ? fs.readdirSync(paths.weeksDir).filter(d => /^\d+$/.test(d)).map(Number).sort() : [];
-if (!weeks.length) { console.error(`no data in ${paths.weeksDir}: run the crawler first`); process.exit(1); }
-const todo = want === 'all' ? weeks : want === 'recent' ? weeks.slice(-2) : [want === 'latest' ? weeks.at(-1) : Number(want)];
+if (!weeks.length) { console.log(`no raw week data in ${paths.weeksDir} (every finished week is archived and the new week has no group files yet): nothing to analyse`); process.exit(0); }
+const todo = (want === 'all' ? weeks : want === 'recent' ? weeks.slice(-2) : [want === 'latest' ? weeks.at(-1) : Number(want)]).filter(s => !isArchived(s)); // archived weeks: stats are saved, raw data is gone
 const STATE_META = (() => { try { return JSON.parse(fs.readFileSync(paths.meta, 'utf8')); } catch { return {}; } })();
 const isFinal = season => STATE_META.finalSeason === season; // set by the crawler once the week's logs and armies are complete
 const SITE = loadSite(SRC);

@@ -56,7 +56,7 @@ export function nameKey(name) { const c = [...nameNorm(name)]; return tok(c[0]) 
 function seasonsToDo() {
   const dir = path.join(DATA_DIR, 'stats');
   const have = fs.existsSync(dir) ? fs.readdirSync(dir).filter(d => /^\d+$/.test(d) && fs.existsSync(path.join(dir, d, 'players'))).map(Number).sort() : [];
-  if (!have.length) { console.error(`no analysed weeks in ${dir}: run "npm run analyze" first`); process.exit(1); }
+  if (!have.length) { console.log(`no weeks with per-player stats in ${dir} (archived weeks keep only their summary JSONs): nothing to do`); process.exit(0); }
   return want === 'all' ? have : want === 'recent' ? have.slice(-2) : [want === 'latest' ? have.at(-1) : Number(want)];
 }
 

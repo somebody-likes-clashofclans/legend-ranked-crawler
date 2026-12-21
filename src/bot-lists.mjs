@@ -99,8 +99,8 @@ const rowOf = (pos, p) => ({
 // ---------- data ----------
 function seasonsToDo() {
   const dir = path.join(DATA_DIR, 'stats');
-  const have = fs.existsSync(dir) ? fs.readdirSync(dir).filter(d => /^\d+$/.test(d) && fs.existsSync(path.join(dir, d, 'meta.json')) && fs.existsSync(path.join(paths.weeksDir, d, 'groups'))).map(Number).sort((a, b) => a - b) : [];
-  if (!have.length) { console.error(`no analysed weeks in ${dir}: run "npm run analyze" first`); process.exit(1); }
+  const have = fs.existsSync(dir) ? fs.readdirSync(dir).filter(d => /^\d+$/.test(d) && fs.existsSync(path.join(dir, d, 'meta.json')) && fs.existsSync(path.join(paths.weeksDir, d, 'groups')) && !fs.existsSync(path.join(dir, d, 'archived.json'))).map(Number).sort((a, b) => a - b) : [];
+  if (!have.length) { console.log(`no analysed weeks with raw data in ${dir} (archived weeks keep only their JSONs): nothing to do`); process.exit(0); }
   return want === 'all' ? have : want === 'recent' ? have.slice(-2) : [want === 'latest' ? have.at(-1) : Number(want)];
 }
 // calls visit(group, league, entries) for every group file whose league is analysed

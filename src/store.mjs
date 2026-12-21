@@ -51,7 +51,8 @@ export class Store {
     if (!keep || !fs.existsSync(paths.weeksDir)) return [];
     const weeks = fs.readdirSync(paths.weeksDir).filter(d => /^\d+$/.test(d)).sort();
     const drop = weeks.slice(0, Math.max(0, weeks.length - keep));
-    for (const w of drop) for (const base of ['weeks', 'stats', 'export']) fs.rmSync(`${paths.weeksDir}/../${base}/${w}`, { recursive: true, force: true });
+    for (const w of drop) for (const base of ['weeks', 'export']) // never 'stats': the stats JSONs of every week are kept forever
+      fs.rmSync(`${paths.weeksDir}/../${base}/${w}`, { recursive: true, force: true });
     return drop;
   }
 }

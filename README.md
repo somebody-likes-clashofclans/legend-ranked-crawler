@@ -45,7 +45,7 @@ npm run sync-site                            # refresh vendor/ army decoder from
 **Pacing:** every run crawls for 30 minutes and stops. `npm run loop` adds a 30-minute break after each run (after the analysis finishes). On GitHub Actions the workflow starts one run per hour (:05), so the break is the rest of the hour: about 25 minutes after a 30-minute crawl plus analyze/publish. Runs never overlap.
 
 GitHub Actions: add the repository secret **`COC_API_KEY`** (Settings > Secrets and variables > Actions; `COC_API_KEY_RANKED` also works and is preferred if set; the workflow fails early with a clear message if neither exists) and the variable `LEGEND1_ROSTER_URL`, then run **crawl-legend-ranked** (also scheduled once an hour).
-State and data live on the orphan branch `crawl-data` (one commit, force-pushed, so history never grows). `KEEP_WEEKS` (default 6 in the workflow) deletes older weeks.
+State and data live on the orphan branch `crawl-data` (one commit, force-pushed, so history never grows). Finished weeks are archived (see **Archiving a finished week**): only their small stats JSONs stay. `KEEP_WEEKS` (default 6 in the workflow) is only a safety net for raw `weeks/` data and never deletes stats.
 
 `scripts/test-local.sh` runs the whole loop against a mock API (`scripts/mock-api.mjs`) with no key needed.
 
@@ -136,6 +136,17 @@ When the ranked week ends (Monday 05:00 UTC, i.e. Sunday 9 pm PST / 10 pm PDT in
 
 The hourly runs continue the sweep until it is complete, so a big week simply finishes over a few runs. The new week's logs start right after.
 
+## Archiving a finished week
+
+The data branch used to hold every week twice (raw group files + per-player stats), about 800 MB per week. Once a week is over and its stats are final, it is **archived**:
+
+1. the crawler finalizes the week (see above) and the analyze workflow builds its stats from the final data (`stats/<season>/`);
+2. **who promoted to Legend I**: `stats/<season>/promotions-l1.json` / `.md` (top 3 of every Legend II group, built from the groups re-read after the week ended) is made *before* anything is deleted, and `stats/promotions-l1.json` always holds the newest week's list. The final week waits for a complete list (`ARCHIVE_PROMO_GRACE_HOURS`);
+3. `scripts/archive-weeks.mjs` (last step of analyze) writes `stats/<season>/archived.json` and deletes the per-player data of that week (`stats/<season>/players/`, `names/`);
+4. the next crawl / refresh / finalize run sees `archived.json`, deletes `weeks/<season>/` and forgets the week's groups, and the publish step removes it from the branch.
+
+**Kept forever (never deleted):** `summary.json`, `meta.json`, `report.md`, `scopes/`, `armies/`, `boards/`, `bot/`, `leaderboards/`, `promotions-l1.json`, `archived.json` of every week (about 15-20 MB per week). Archived weeks are never analysed again. Weeks older than the last final week are archived as they are, since nothing will update them.
+
 ## Settings (environment variables)
 
 | Variable | Default | |
@@ -155,7 +166,8 @@ The hourly runs continue the sweep until it is complete, so a big week simply fi
 | `FINAL_TOP_N` | 5000 | finalize: per-player log re-reads for the top N per league by offense and by defense trophies (0 = everyone, the old slow behavior) |
 | `FINAL_TOP_LEAGUES` | `FINAL_LEAGUES` (L2,L3) | leagues that get the top-N player re-reads |
 | `FINAL_WINDOW_HOURS` | 24 | how long after a week ended the no-army sweep still runs |
-| `KEEP_WEEKS` | 0 (all) | delete older weeks |
+| `KEEP_WEEKS` | 0 (all) | safety net: delete raw `weeks/` data of older weeks (stats JSONs are never deleted) |
+| `ARCHIVE_PROMO_GRACE_HOURS` | 72 | analyze workflow: how long the final week waits for its complete Legend I promotion list before it is archived without one |
 | `MAX_CALLS` | 0 | stop after N calls (test runs) |
 | `DATA_DIR` | `data` | |
 

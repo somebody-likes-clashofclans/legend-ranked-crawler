@@ -47,6 +47,7 @@ function plan() {
   const w = weeks();
   if (w.length < 2) return no('fewer than two weeks of data');
   const prev = w.at(-2), state = stateMeta();
+  if (fs.existsSync(path.join(statsDir(prev), 'archived.json'))) { log(`week ${prev} is archived: analysing only the newest week`); return 'latest'; }
   if (!state.finalAt || Number(state.finalSeason) !== prev) return no(`week ${prev} is not the final week`);
   const dir = statsDir(prev), meta = readJson(path.join(dir, 'meta.json')), stamp = readJson(path.join(dir, 'analyze-stamp.json'));
   if (!meta || !meta.final || meta.finalizedAt !== state.finalAt) return no(`stats of week ${prev} are not final / not from this finalize`);
