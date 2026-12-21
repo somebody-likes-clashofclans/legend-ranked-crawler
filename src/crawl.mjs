@@ -46,7 +46,7 @@ const TOP_REFRESH_MIN = Number(env.TOP_REFRESH_MIN ?? 10);   // ...re-read whene
 // Group lane: every response of /leaguegroup carries the CURRENT trophies of all 100 members, so ONE call per group refreshes the whole group (the promotion / demotion
 // cutoffs are built from those trophies). Per-player log refreshes are 100x too slow to keep them current, so groups whose data is older than this get one call each, stalest first.
 const GROUP_REFRESH_MIN = Number(env.GROUP_REFRESH_MIN ?? 30);   // 0 = off
-const GROUP_SHARE = Math.min(1, Math.max(0, Number(env.GROUP_SHARE ?? 0.7))); // share of refresh-run tasks given to the group lane while groups are due
+const GROUP_SHARE = Math.min(1, Math.max(0, Number(env.GROUP_SHARE ?? 0.85))); // share of refresh-run tasks given to the group lane while groups are due
 // A week counts as final once THESE leagues are fully re-read (default Legend II / III: ~4,400 groups). Dragon / Electro hold ~3.4 million players: they are re-read
 // afterwards on a best-effort basis (qFinalLow) and no longer keep the whole week from ever being marked final (that is why finalize runs never finished).
 const FINAL_LEAGUES = new Set(String(env.FINAL_LEAGUES ?? 'L2,L3').split(',').map(x => x.trim()).filter(Boolean).map(x => (/^l[123]$/i.test(x) ? x.toUpperCase() : x.toLowerCase())));
@@ -281,16 +281,18 @@ async function doLogs(job) {
   me.ts = nowSec();
   p.ot = me.o[6]; p.dt = me.d[6];                // offense / defense trophies, kept on the player so the priority lists need no group files
   // town hall: free when a clan scan saw them, otherwise one profile call (it never changes in-week, so only done once per player)
-  if (!p.th) {
+  if (!p.th && !job.grp) {   // group-lane reads stay at ONE call each, so a full lap over every group is ~3x faster
     const pr = await api(`/players/${enc(tag)}`);
     if (pr?.townHallLevel) { p.th = pr.townHallLevel; c.thFetched++; }
   }
   if (p.th) me.th = p.th;
-  if (ARMIES && season === cur()) {
-    if (kind === 'refresh' && me.a && me.o[0] === prevAttacks) c.armySkipped = (c.armySkipped || 0) + 1; // no new attacks since the last read: the army can't have changed, save the call
+  if (job.grp) {
+    if (me.a && me.an === undefined && prevAttacks >= 0) me.an = prevAttacks; // remember which attack count the stored army belongs to
+  } else if (ARMIES && season === cur()) {
+    if (kind === 'refresh' && me.a && me.o[0] === (me.an ?? prevAttacks)) c.armySkipped = (c.armySkipped || 0) + 1; // no new attacks since the last read: the army can't have changed, save the call
     else {
       const army = await latestArmy(tag);
-      if (army) { me.a = army[0]; me.at = army[1]; c.armyFound++; } else c.armyNone++; // keep the previous army if the log has none now
+      if (army) { me.a = army[0]; me.at = army[1]; me.an = me.o[0]; c.armyFound++; } else c.armyNone++; // keep the previous army if the log has none now
     }
   } else if (ARMIES && kind === 'final' && !me.a && !me.af && armySweepOpen()) {
     // week is over: everyone who still has no army gets one last look at their battle log (only attacks inside that week count)
@@ -402,12 +404,13 @@ const finalGrpDue = j => { const g = S.groups[`${j.season}|${j.group}`]; return 
 function fillFinalGroups() {
   let n = 0;
   for (const g of Object.values(S.groups)) {
-    if (g.s !== prev() || !isFinalLeague(g.l) || !g.m.length || (g.ts || 0) >= g.s + SEASON_SECONDS) continue;
+    if (g.s !== prev() || !g.l || !isTarget(g.l) || !g.m.length || (g.ts || 0) >= g.s + SEASON_SECONDS) continue;
     let best = null, bl = Infinity;
     for (const t of g.m) { const lt = S.players[t]?.lt?.[g.s] || 0; if (lt < g.s + SEASON_SECONDS && lt < bl) { bl = lt; best = t; } }
     if (best) { qFinalGrp.push({ kind: bl ? 'final' : 'new', season: g.s, group: g.g, tag: best, league: g.l, grp: 1, ts: g.ts || 0 }); n++; }
   }
-  qFinalGrp.a.sort((x, y) => x.ts - y.ts); // stalest group first
+  const rank = j => (j.league === 'L2' ? 0 : isFinalLeague(j.league) ? 1 : 2); // L2 first: the Legend I promotion list waits for it
+  qFinalGrp.a.sort((x, y) => rank(x) - rank(y) || x.ts - y.ts); // then stalest group first
   return n;
 }
 
@@ -476,7 +479,7 @@ function buildQueues() {
     }
   }
   if (DO_REFRESH) topUpRefresh();
-  if (DO_FINAL && finalPending()) console.log(`final sweep: ${fillFinalGroups()} groups of ${[...FINAL_LEAGUES]} to re-read once | per-player logs queued: ${qFinal.size} in ${[...FINAL_LEAGUES]}, ${qFinalLow.size} in other leagues (best effort) | army sweep ${qArmy.size}`);
+  if (DO_FINAL && finalPending()) console.log(`final sweep: ${fillFinalGroups()} groups to re-read once | per-player logs queued: ${qFinal.size} in ${[...FINAL_LEAGUES]}, ${qFinalLow.size} in other leagues (best effort) | army sweep ${qArmy.size}`);
 }
 
 // The current ranked season id comes from the game (one profile call), not from arithmetic: only when no profile is
@@ -593,7 +596,7 @@ clearInterval(ticker); clearInterval(saver); if (memGuard) clearInterval(memGuar
 
 S.meta.lastRun = nowSec();
 // Last week is final once every log was re-read and nobody without an army is left to look at (nothing failed, nothing left in the queues).
-if (DO_FINAL && finalPending() && !fatal && !stopping && !qFinal.size && !qArmy.size && !c.finalFail && !inflight.size) {
+if (DO_FINAL && finalPending() && !fatal && !stopping && !qFinalGrp.size && !qFinal.size && !qArmy.size && !c.finalFail && !inflight.size) {
   S.meta.finalSeason = prev(); S.meta.finalAt = nowSec();
   console.log(`week ${prev()} is final: ${c.armyFinal} armies found in the final sweep, ${c.armyFinalNone} players have none`);
 }

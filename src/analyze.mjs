@@ -15,6 +15,7 @@ import vm from 'node:vm';
 import crypto from 'node:crypto';
 import { env, DEFAULT_LEAGUES, DATA_DIR, paths, readGz, readJson, writeJson, writeGz, iso, SEASON_SECONDS } from './lib.mjs';
 import { CLASSIFIER_PATCH } from './classifier-patch.mjs';
+import { publishPromotions } from './promotions.mjs';
 
 const args = process.argv.slice(2);
 const opt = (n, d) => { const i = args.indexOf('--' + n); return i >= 0 ? args[i + 1] : d; };
@@ -199,6 +200,11 @@ function processSeason(season, SITE) {
 
   const SC = { all: mkScope() };   // league scopes (L2, electro-33, ...) are added as leagues turn up in the data
   const CUTS = { all: mkCut(), L2: mkCut(), L3: mkCut() };
+  // Trophies move all week, so a group read hours ago reads far too low and drags the lowest cutoffs down. Only recently read groups count
+  // (live week: last CUTOFF_MAX_AGE_HOURS; ended week: read after it ended), unless a league has too few of those.
+  const FRESH = { all: mkCut(), L2: mkCut(), L3: mkCut() };
+  const freshAfter = liveWeek ? Date.now() / 1000 - (Number(env.CUTOFF_MAX_AGE_HOURS) || 3) * 3600 : season + SEASON_SECONDS;
+  const pickCuts = k => ((FRESH[k]?.groups || 0) >= (CUTS[k]?.groups || 0) * 0.25 && FRESH[k]?.groups ? FRESH : CUTS);
   const getTh = n => SC['th' + n] || (SC['th' + n] = mkScope());
   const rows = [], seen = new Set();
   const infoCache = new Map();
@@ -210,6 +216,7 @@ function processSeason(season, SITE) {
   for (const file of fs.readdirSync(dir).filter(f => f.endsWith('.json.gz'))) {
     const g = readGz(path.join(dir, file)); if (!g || !analyzeLeague(g.league)) continue; nGroups++;
     noteGroupCutoffs(CUTS, g);
+    if ((g.fetched || 0) >= freshAfter) noteGroupCutoffs(FRESH, g);
     for (const [tag, rec] of Object.entries(g.p)) {
       if (seen.has(tag)) continue; seen.add(tag);
       const l = rec.l || g.league || null;
@@ -303,7 +310,7 @@ function processSeason(season, SITE) {
     summary[k] = { ...G, rates: { avgStars: r2(G.st / (G.att || 1)), avg3: pct(G.s3, G.att), avgDestruction: r2(G.pct / (G.att || 1)), defAvgStars: r2(G.dst / (G.def || 1)), def3: pct(G.dstars[3], G.def), def0: pct(G.dstars[0], G.def) } };
     const L = poolFor(k);
     writeJson(path.join(out, 'scopes', `${k}.json`), {
-      schema: SCHEMA, scope: k, week, generatedAt, G: summary[k], hitrate: t.hit, cutoffs: finishCuts(CUTS, k), leagues: [...t.leagues.values()].sort((a, b) => b.lid - a.lid),
+      schema: SCHEMA, scope: k, week, generatedAt, G: summary[k], hitrate: t.hit, cutoffs: finishCuts(pickCuts(k), k), leagues: [...t.leagues.values()].sort((a, b) => b.lid - a.lid),
       thMix: [...t.thMix.values()].sort((a, b) => b.th - a.th).map(x => ({ ...x, share: pct(x.n, G.tracked) })), tops: L ? tops(L) : tops({}),
     });
 
@@ -429,6 +436,7 @@ const todo = want === 'all' ? weeks : want === 'recent' ? weeks.slice(-2) : [wan
 const STATE_META = (() => { try { return JSON.parse(fs.readFileSync(paths.meta, 'utf8')); } catch { return {}; } })();
 const isFinal = season => STATE_META.finalSeason === season; // set by the crawler once the week's logs and armies are complete
 const SITE = loadSite(SRC);
+try { publishPromotions(); } catch (e) { console.warn(`promotions list not written: ${e.message}`); }
 let last = null;
 for (const s of todo) last = processSeason(s, SITE) || last;
 if (last) writeJson(path.join(DATA_DIR, 'stats', 'current.json'), { schema: SCHEMA, season: last.season, generatedAt: last.generatedAt });
