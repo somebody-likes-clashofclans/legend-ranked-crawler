@@ -136,6 +136,7 @@ function processSeason(season) {
     code, name: leagueName(code), lid: leagueId(code), players: 0, qa: 0, qd: 0,
     minAtk: minOf(mx.get(code)?.att || 0), minDef: minOf(mx.get(code)?.def || 0), maxAtk: mx.get(code)?.att || 0, maxDef: mx.get(code)?.def || 0,
     h: histsOf(METRICS), gh: histsOf(GROUP_METRICS), boards: Object.fromEntries(Object.keys(BOARDS).map(b => [b, []])), groups: [],
+    tr: { offTr: new Map(), defTr: new Map() },   // trophy value -> players, EVERYONE who attacked / defended (no minimum)
   }).get(code);
   const seen = new Set();
   eachGroup(season, (g, league, entries) => {
@@ -156,6 +157,8 @@ function processSeason(season) {
         ld: d[0], d3: d[1], dz: d[4], dst: 3 * d[1] + 2 * d[2] + d[3], dpct: d[5], dt: d[6],
       };
       if (p.tr > 0) S.h.trophies.add(p.tr);
+      if (p.la > 0) S.tr.offTr.set(p.ot, (S.tr.offTr.get(p.ot) || 0) + 1);
+      if (p.ld > 0) S.tr.defTr.set(p.dt, (S.tr.defTr.get(p.dt) || 0) + 1);
       if (r.o && p.la >= S.minAtk) {
         S.qa++;
         S.h.threeRate.add(p.s3 / p.la); S.h.avgStars.add(p.st / p.la); S.h.avgDestr.add(p.pct / p.la); S.h.offTr.add(p.ot);
@@ -191,6 +194,8 @@ function processSeason(season) {
       players: S.players, qualified: { attack: S.qa, defense: S.qd },
       thresholds: { minAttacks: S.minAtk, minDefenses: S.minDef, maxAttacks: S.maxAtk, maxDefenses: S.maxDef },
       benchmarks,
+      // [trophies, players] pairs, best first: places a player the crawler has not seen next to the players with the closest totals
+      trophyRanks: Object.fromEntries(Object.entries(S.tr).map(([k, m]) => [k, [...m].sort((a, b) => b[0] - a[0])])),
       boards,
       groups: {
         total: ranked.length, minMembers: MIN_GROUP, benchmarks: groupBench, file: gfile,
