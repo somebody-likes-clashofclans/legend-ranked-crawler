@@ -42,6 +42,8 @@ const CRAWL_PREVIOUS = (env.CRAWL_PREVIOUS ?? '0') === '1'; // also crawl each p
 const FINALIZE = (env.FINALIZE ?? '1') !== '0';             // after the week rolls over, re-read last week's logs once so they are final
 const REFRESH_HOURS = Number(env.REFRESH_HOURS ?? 2);       // re-read this week's logs when older than this (0 = never); stalest first, so the crawl keeps cycling through everyone
 const TOP_N = Number(env.TOP_N ?? 250);                      // priority refresh: the top N players per league by offense trophies and by defense trophies (0 = off)
+const TOP_TH_N = Number(env.TOP_TH_N ?? 100);              // also priority: top N per town hall by league trophies, ANY league
+const TOP_TH_REFRESH_MIN = Number(env.TOP_TH_REFRESH_MIN ?? 60);
 const TOP_REFRESH_MIN = Number(env.TOP_REFRESH_MIN ?? 10);   // ...re-read whenever their log is older than this many minutes
 // Group lane: every response of /leaguegroup carries the CURRENT trophies of all 100 members, so ONE call per group refreshes the whole group (the promotion / demotion
 // cutoffs are built from those trophies). Per-player log refreshes are 100x too slow to keep them current, so groups whose data is older than this get one call each, stalest first.
@@ -315,6 +317,7 @@ async function doLogs(job) {
   for (const m of members) {
     const q = S.players[m.tag] ||= (c.newPlayers++, {});
     q.n = m.name || q.n;
+    if (season === cur()) q.tr = m.trophies;
     if (m.clanTag) { q.c = m.clanTag; q.cn = m.clanName; noteClan(m.clanTag, m.clanName); }
     if (season === cur()) { q.cg = [group, season]; if (g.l) q.l = g.l; }
     else if (season === prev()) q.pg = [group, season];
@@ -393,17 +396,36 @@ function computeTopSet() {
     arr.sort((a, b) => b[2][f] - a[2][f]);
     for (const [t, g] of arr.slice(0, TOP_N)) set.set(t, { kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l });
   }
+  if (TOP_TH_N > 0) {
+    const ths = new Map();
+    const trim = arr => { arr.sort((a, b) => b[2] - a[2]); arr.length = Math.min(arr.length, TOP_TH_N); };
+    for (const g of Object.values(S.groups)) {
+      if (g.s !== cur() || !g.l) continue;
+      for (const t of g.m) {
+        const p = S.players[t];
+        if (!p?.th || !(p.tr > 0) || p.cg?.[1] !== g.s) continue;
+        let arr = ths.get(p.th); if (!arr) ths.set(p.th, arr = []);
+        arr.push([t, g, p.tr]);
+        if (arr.length >= TOP_TH_N * 4) trim(arr);
+      }
+    }
+    for (const arr of ths.values()) {
+      trim(arr);
+      for (const [t, g] of arr) if (!set.has(t)) set.set(t, { kind: S.players[t].lt?.[g.s] ? 'refresh' : 'new', season: g.s, group: g.g, tag: t, league: g.l, every: TOP_TH_REFRESH_MIN });
+    }
+  }
   topSet = [...set.values()]; topSetAt = Date.now();
 }
-function fillTop() { // queue the priority players whose log is older than TOP_REFRESH_MIN, stalest first
-  if (!(TOP_N > 0)) return 0;
+function fillTop() { // queue the priority players who are due: never-read logs first, then stalest
+  if (!(TOP_N > 0 || TOP_TH_N > 0)) return 0;
   if (Date.now() - topSetAt > 5 * 60_000) computeTopSet();
-  const due = topSet.filter(j => { const lt = S.players[j.tag]?.lt?.[j.season]; return !!lt && lt < nowSec() - TOP_REFRESH_MIN * 60 && lt < j.season + SEASON_SECONDS; })
-    .sort((a, b) => S.players[a.tag].lt[a.season] - S.players[b.tag].lt[b.season]);
+  const age = j => S.players[j.tag]?.lt?.[j.season] || 0;
+  const due = topSet.filter(topDue).sort((a, b) => age(a) - age(b));
   for (const j of due) qTop.push(j);
   return due.length;
 }
-const topDue = j => { const lt = S.players[j.tag]?.lt?.[j.season]; return !!lt && lt < nowSec() - TOP_REFRESH_MIN * 60 && lt < j.season + SEASON_SECONDS; };
+// town hall entries (j.every) are also due when never read; the league entries only once they have been read
+const topDue = j => { const lt = S.players[j.tag]?.lt?.[j.season]; if (nowSec() >= j.season + SEASON_SECONDS) return false; return lt ? lt < nowSec() - (j.every || TOP_REFRESH_MIN) * 60 : !!j.every; };
 
 // The finished week's top FINAL_TOP_N players per league by offense trophies and by defense trophies. Read from the stored group files of that week:
 // the live player records (p.ot / p.dt) already hold the NEW week once refresh runs started after the rollover.

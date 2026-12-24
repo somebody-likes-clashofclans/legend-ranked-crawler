@@ -227,6 +227,7 @@ function processSeason(season, SITE) {
       const row = {
         i: rows.length, tag, name: cleanName(rec.n, tag), th, l, lid: leagueId(l), ln: leagueName(l), cn: rec.cn || null, clan: rec.c || null, hasLg: !!l, tr: rec.tr || 0, rank: rec.r || 0,
         na: (rec.aw || 0) + (rec.al || 0), nd: (rec.dw || 0) + (rec.dl || 0),
+        aw: rec.aw || 0, al: rec.al || 0, dw: rec.dw || 0, dl: rec.dl || 0,
         la: o[0], ld: d[0], s3: o[1], st: 3 * o[1] + 2 * o[2] + o[3], pct: o[5], ot: o[6],
         dst: 3 * d[1] + 2 * d[2] + d[3], d3: d[1], dz: d[4], dpct: d[5], dt: d[6], ah: [o[4], o[3], o[2], o[1]], dh: [d[4], d[3], d[2], d[1]], ok: rec.ok ? 1 : 0, logged: !!rec.o,
       };
@@ -302,6 +303,29 @@ function processSeason(season, SITE) {
 
   const generatedAt = new Date().toISOString();
   const week = { season, start: season, end: season + SEASON_SECONDS, startIso: iso(season) };
+
+  // ----- ranks/th<N>.json: sorted value lists (best first) so the bot can rank a player by hand, e.g. from current totals only -----
+  const byTh = new Map();
+  for (const r of rows) if (r.th >= MIN_TH) (byTh.get(r.th) || byTh.set(r.th, []).get(r.th)).push(r);
+  for (const [th, pool] of byTh) {
+    const vecs = (has, vec, asc = -1) => pool.filter(has).map(vec).sort((a, b) => asc * (a[0] - b[0]) || b[1] - a[1]);
+    const league = {};
+    for (const r of pool) if (r.hasLg) (league[r.lid] ||= []).push(r.tr);
+    for (const l of Object.values(league)) l.sort((a, b) => b - a);
+    writeJson(path.join(out, 'ranks', `th${th}.json`), {
+      league,
+      global: vecs(r => r.hasLg, r => [r.lid, r.tr]),
+      wins: vecs(r => r.na > 0, r => [r.aw, -r.al]),
+      dwins: vecs(r => r.nd > 0, r => [r.dw, -r.dl]),
+      attack: vecs(METRICS.attack.qual, r => [r6(r.w3), r.na]),
+      stars: vecs(METRICS.stars.qual, r => [r6(r.st / r.la), r.na]),
+      most3: vecs(METRICS.most3.qual, r => [r.s3, r.na]),
+      defense: vecs(METRICS.defense.qual, r => [r6(r.dst / r.ld), r.nd], 1),
+      zero: vecs(METRICS.zero.qual, r => [r.dz, r.nd]),
+      offtr: vecs(METRICS.offtr.qual, r => [r.ot, r.na]),
+      deftr: vecs(METRICS.deftr.qual, r => [r.dt, r.nd]),
+    });
+  }
   const pack = x => ({ n: x.n, players: x.p, st: x.st, s3: x.s3, pct: x.pct });
   const list = (m, labeler, key) => [...m].map(([id, x]) => ({ [key]: id, label: labeler(id), ...pack(x) })).sort((a, b) => b.n - a.n);
   const summary = {};
