@@ -72,6 +72,12 @@ const SEASON_ANCHOR = Number(env.SEASON_ANCHOR || 1796014800); // any known seas
 const KEEP_WEEKS = Number(env.KEEP_WEEKS || 0);             // 0 = keep every week
 const SAVE_EVERY_MIN = Number(env.SAVE_EVERY_MIN || 5);
 const LIMIT_CALLS = Number(env.MAX_CALLS || 0);             // >0 = stop after N API calls (test runs)
+// Catch-up lane, EVERY league: a group response holds each member's game totals, so we know whose log is missing or behind, or who has no army.
+// p.u = [season, battles the game reports, battles in the stored log, army looked up (0/1)]
+const CATCH_SHARE = Math.min(1, Math.max(0, Number(env.CATCH_SHARE ?? 0.8)));  // share of tasks while this lane has work
+const CATCH_MAX = Number(env.CATCH_MAX || 60000);
+const CATCH_STALE_HOURS = Number(env.CATCH_STALE_HOURS ?? 3);                  // a log that is only behind is re-read at most this often
+const CATCH_WEIGHT = Math.max(1, Number(env.CATCH_WEIGHT ?? 4));               // turns for Legend II / III per turn of each other league
 // Memory: the saved state is millions of players, so queues must stay small. One run only makes ~30-40k calls, so each queue keeps at most QUEUE_MAX jobs.
 // Jobs that don't fit are not lost: every job is derived from the saved state, so buildQueues() finds them again next run (the number dropped is reported as queueDropped).
 const QUEUE_MAX = Number(env.QUEUE_MAX || 60000);
@@ -94,7 +100,9 @@ const prev = () => S.meta.season - SEASON_SECONDS;
 
 // ---------- queues ----------
 class Queue { constructor() { this.a = []; this.i = 0; } push(x) { this.a.push(x); } pop() { return this.i < this.a.length ? this.a[this.i++] : undefined; } get size() { return this.a.length - this.i; } }
-const qTop = new Queue(), qFirst = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qGrp = new Queue(), qFinalLow = new Queue(), qFinalGrp = new Queue(), qClan2 = new Queue();
+const qTop = new Queue(), qFirst = new Queue(), qNew = new Queue(), qFinal = new Queue(), qArmy = new Queue(), qProf = new Queue(), qClan0 = new Queue(), qClan1 = new Queue(), qRefresh = new Queue(), qGrp = new Queue(), qFinalLow = new Queue(), qFinalGrp = new Queue(), qClan2 = new Queue(), qCatch = new Queue();
+let catchTick = 0;
+const catchTurn = () => (catchTick++ % 10) < Math.round(CATCH_SHARE * 10);
 let discoveryTick = 0;
 const queuedLog = new Set(), queuedProf = new Set(), queuedClan = new Set(), inflight = new Set();
 
@@ -147,6 +155,64 @@ function registerGroup(season, group, league) {
   if (!S.groups[key]) { S.groups[key] = { s: season, g: group, l: league ?? null, m: [], ts: 0 }; c.newGroups++; }
   else if (league && !S.groups[key].l) S.groups[key].l = league;
   return S.groups[key];
+}
+
+// ---------- catch-up ----------
+function usage(p, season) { if (p.u?.[0] !== season) p.u = [season, 0, 0, 0]; return p.u; }
+function noteRecord(p, season, r) { // r = one player's record in a group file
+  const u = usage(p, season);
+  u[1] = (r.aw || 0) + (r.al || 0) + (r.dw || 0) + (r.dl || 0);
+  if (r.o && r.d) u[2] = r.o[0] + r.d[0];
+  if (r.a) u[3] = 1;
+}
+function catchKind(t, season) { // 'missing' log, 'army', 'stale' log, or null
+  const p = S.players[t], u = p?.u;
+  if (!u || u[0] !== season || !(u[1] > 0)) return null;
+  const lt = p.lt?.[season];
+  if (!lt) return 'missing';
+  if (ARMIES && !u[3] && u[2] > 0) return 'army';
+  return u[2] < u[1] && lt < nowSec() - CATCH_STALE_HOURS * 3600 ? 'stale' : null;
+}
+function backfillUsage() { // once per week: fill p.u from the group files already stored
+  let n = 0;
+  for (const g of Object.values(S.groups)) {
+    if (g.s !== cur() || !g.l) continue;
+    const gf = readGz(paths.groupFile(g.s, g.g), null); if (!gf) continue;
+    for (const [t, r] of Object.entries(gf.p || {})) { const p = S.players[t]; if (p) { noteRecord(p, g.s, r); n++; } }
+  }
+  console.log(`catch-up: game totals filled in for ${n} players`);
+}
+function fillCatch() {
+  const by = new Map(), count = {};
+  for (const g of Object.values(S.groups)) {
+    if (g.s !== cur() || !g.l) continue;
+    for (const t of g.m) {
+      const k = catchKind(t, g.s); if (!k) continue;
+      let b = by.get(g.l); if (!b) by.set(g.l, b = { missing: [], army: [], stale: [] });
+      b[k].push([t, g]);
+      (count[g.l] ||= { missing: 0, army: 0, stale: 0 })[k]++;
+    }
+  }
+  const lanes = [...by].map(([l, b]) => ({ a: [...b.missing, ...b.army, ...b.stale], i: 0, w: l === 'L2' || l === 'L3' ? CATCH_WEIGHT : 1 }));
+  let left = lanes.length;
+  while (left && qCatch.size < CATCH_MAX) {
+    left = 0;
+    for (const L of lanes) {
+      for (let n = 0; n < L.w && L.i < L.a.length; n++) { const [t, g] = L.a[L.i++]; qCatch.push({ season: g.s, group: g.g, tag: t, league: g.l }); }
+      if (L.i < L.a.length) left++;
+    }
+  }
+  c.backlog = count;
+  console.log(`catch-up backlog: ${JSON.stringify(count)} | queued ${qCatch.size}`);
+}
+function nextCatch() {
+  let j;
+  while ((j = qCatch.pop())) {
+    const k = catchKind(j.tag, j.season);
+    if (!k || j.season !== cur() || nowSec() >= j.season + SEASON_SECONDS || inflight.has(`L${j.season}|${j.tag}`) || inflight.has(`A${j.season}|${j.tag}`)) continue;
+    return k === 'army' ? { t: 'army', live: 1, ...j } : { t: 'log', kind: k === 'missing' ? 'new' : 'refresh', ...j };
+  }
+  return null;
 }
 
 // ---------- seeds ----------
@@ -279,6 +345,7 @@ async function doLogs(job) {
     const r = gf.p[m.tag] ||= {};
     r.l = g.l; r.n = m.name; r.c = m.clanTag; r.cn = m.clanName; r.r = i + 1; r.tr = m.trophies; r.aw = m.aw; r.al = m.al; r.dw = m.dw; r.dl = m.dl;
     const known = S.players[m.tag]; if (known?.th && !r.th) r.th = known.th;
+    if (season === cur()) noteRecord(S.players[m.tag] ||= (c.newPlayers++, {}), season, r);
   });
   const me = gf.p[tag] ||= {};
   const prevAttacks = me.o ? me.o[0] : -1;
@@ -301,6 +368,7 @@ async function doLogs(job) {
     else {
       const army = await latestArmy(tag);
       if (army) { me.a = army[0]; me.at = army[1]; me.an = me.o[0]; c.armyFound++; } else c.armyNone++; // keep the previous army if the log has none now
+      if (army !== undefined) usage(p, season)[3] = 1;
     }
   } else if (ARMIES && kind === 'final' && !me.a && !me.af && armySweepOpen()) {
     // week is over: everyone who still has no army gets one last look at their battle log (only attacks inside that week count)
@@ -308,6 +376,7 @@ async function doLogs(job) {
     if (army === undefined) c.finalFail++;
     else { me.af = 1; if (army) { me.a = army[0]; me.at = army[1]; c.armyFinal++; } else c.armyFinalNone++; }
   }
+  if (season === cur()) noteRecord(p, season, me); // after the read: log count and army
   p.lt[season] = nowSec();
   const keep = Object.keys(p.lt).sort().slice(-3); // remember only the latest 3 seasons
   for (const k of Object.keys(p.lt)) if (!keep.includes(k)) delete p.lt[k];
@@ -331,6 +400,15 @@ async function doLogs(job) {
 // Army-only pass for a finished week: players whose final log is already stored but who never got an army.
 async function doArmy(job) {
   const { season, group, tag } = job;
+  if (job.live) { // running week: the log is stored but there is no army
+    const rec = S.groupFile(season, group, job.league).p[tag];
+    if (!rec) return true;
+    const army = await latestArmy(tag, season);
+    if (army === undefined) { c.fail++; return false; }
+    if (army) { rec.a = army[0]; rec.at = army[1]; rec.an = rec.o?.[0]; c.armyFound++; } else c.armyNone++;
+    usage(S.players[tag], season)[3] = 1;
+    return true;
+  }
   if (!fs.existsSync(paths.groupFile(season, group))) return true; // no stored file for that group: nothing to complete
   const gf = S.groupFile(season, group, job.league);
   const me = gf.p[tag];
@@ -355,11 +433,13 @@ function nextTask() {
   }
   if (DO_DISCOVER) while ((j = qFirst.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_DISCOVER && (discoveryTick++ % 10) < Math.round(DISCOVERY_SHARE * 10)) while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
+  if (DO_DISCOVER && catchTurn() && (j = nextCatch())) return j;
   if (DO_DISCOVER) while ((j = qNew.pop())) { if (logWanted('new', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_FINAL) while ((j = qFinal.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_FINAL && !DO_REFRESH) while ((j = qFinalLow.pop())) { if (logWanted('final', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_REFRESH && !qTop.size && Date.now() - lastTopQ > 30_000) { lastTopQ = Date.now(); fillTop(); }
   while ((j = qTop.pop())) { if (topDue(j) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
+  if (DO_REFRESH && catchTurn() && (j = nextCatch())) return j;
   if (DO_DISCOVER) while ((j = qProf.pop())) { queuedProf.delete(j); if (needProfile(S.players[j]) && !inflight.has('P' + j)) return { t: 'profile', tag: j }; }
   if (DO_DISCOVER) for (const q of [qClan0, qClan1]) while ((j = q.pop())) { queuedClan.delete(j); const cl = S.clans[j]; if (cl && !cl.ts && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
   if (DO_REFRESH && GROUP_REFRESH_MIN > 0 && (grpTick++ % 10) < Math.round(GROUP_SHARE * 10)) {
@@ -368,6 +448,7 @@ function nextTask() {
   }
   if (DO_REFRESH) while ((j = qRefresh.pop())) { if (logWanted('refresh', j.season, j.tag) && !inflight.has(`L${j.season}|${j.tag}`)) return { t: 'log', ...j }; }
   if (DO_DISCOVER) while ((j = qClan2.pop())) { const cl = S.clans[j]; if (cl && !cl.gone && !inflight.has('C' + j)) return { t: 'clan', tag: j }; }
+  if ((DO_DISCOVER || DO_REFRESH) && (j = nextCatch())) return j; // every other lane is empty: catch-up takes the free turn too
   // nothing left but time remains: queue the next lap of refreshes (at most once a minute)
   if (DO_REFRESH && Date.now() - lastTopUp > 60_000 && Date.now() < deadline - 30_000) { lastTopUp = Date.now(); if (topUpRefresh()) return nextTask(); }
   return null;
@@ -435,7 +516,10 @@ function computeFinalTop() {
     if (g.s !== prev() || !FINAL_TOP_LEAGUES.has(g.l)) continue;
     const gf = readGz(paths.groupFile(g.s, g.g), null); if (!gf) continue;
     let arr = by.get(g.l); if (!arr) by.set(g.l, arr = []);
-    for (const [t, r] of Object.entries(gf.p || {})) if (r.o && r.d) arr.push([t, r.o[6] || 0, r.d[6] || 0]);
+    for (const [t, r] of Object.entries(gf.p || {})) { // Legend II / III: every incomplete log gets a final read, not only the top N
+      if ((r.aw || 0) + (r.al || 0) + (r.dw || 0) + (r.dl || 0) > (r.o && r.d ? r.o[0] + r.d[0] : 0)) finalTop.add(t);
+      if (r.o && r.d) arr.push([t, r.o[6] || 0, r.d[6] || 0]);
+    }
   }
   for (const [lg, arr] of by) {
     const before = finalTop.size;
@@ -526,6 +610,7 @@ function buildQueues() {
     }
   }
   if (DO_REFRESH) topUpRefresh();
+  if (DO_DISCOVER || DO_REFRESH) { if (S.meta.useIdx !== cur()) { backfillUsage(); S.meta.useIdx = cur(); } fillCatch(); }
   if (DO_FINAL && finalPending()) console.log(`final sweep: ${fillFinalGroups()} groups to re-read once | top players selected: ${finalTop ? finalTop.size : 'all'} | per-player logs queued: ${qFinal.size} in ${[...FINAL_LEAGUES]}, ${qFinalLow.size} in other leagues (best effort) | army sweep ${qArmy.size}`);
 }
 
@@ -662,7 +747,7 @@ clearInterval(ticker); clearInterval(saver); if (memGuard) clearInterval(memGuar
 
 S.meta.lastRun = nowSec();
 // Last week is final once every log was re-read and nobody without an army is left to look at (nothing failed, nothing left in the queues).
-if (DO_FINAL && finalPending() && !fatal && !stopping && !qFinalGrp.size && !qFinal.size && !qArmy.size && !c.finalFail && !inflight.size) {
+if (DO_FINAL && finalPending() && !fatal && !stopping && !qFinalGrp.size && !qFinal.size && !qArmy.size && !c.finalFail && !inflight.size && (MODE === 'all' || !c.grpRefresh)) { // a group sweep may reveal more incomplete logs: check again next run
   S.meta.finalSeason = prev(); S.meta.finalAt = nowSec();
   console.log(`week ${prev()} is final: ${c.armyFinal} armies found in the final sweep, ${c.armyFinalNone} players have none`);
 }

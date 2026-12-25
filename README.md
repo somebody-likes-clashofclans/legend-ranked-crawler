@@ -172,3 +172,14 @@ The data branch used to hold every week twice (raw group files + per-player stat
 | `DATA_DIR` | `data` | |
 
 Tag note: the crawler normalizes tags (`##ruyjgj9q` → `#RUYJGJ9Q`; the letter O becomes 0).
+
+## Catch-up lane (all leagues)
+
+A `leaguegroup` response holds the game's own battle totals for all 100 members, so the crawler knows whose stored log is missing or behind, and who has a log but no army. Those players are read in their own lane (missing first, then no army, then behind), with Legend II / III getting more turns. The run log prints `catch-up backlog` per league. When finalizing, every Legend II / III player with an incomplete log gets a last read.
+
+| Variable | Default | |
+|---|---|---|
+| `CATCH_SHARE` | 0.8 | share of tasks for this lane while it has work |
+| `CATCH_MAX` | 60000 | most players queued per run |
+| `CATCH_STALE_HOURS` | 3 | a log that is only behind is re-read at most this often |
+| `CATCH_WEIGHT` | 4 | turns for Legend II / III per turn of each other league |
