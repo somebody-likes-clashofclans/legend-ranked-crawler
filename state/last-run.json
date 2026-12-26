@@ -1,0 +1,143 @@
+{
+  "finishedAt": "2026-12-26T21:51:30.766Z",
+  "mode": "crawl",
+  "minutes": 26.2,
+  "season": 1797829200,
+  "apiBase": "https://cocproxy.royaleapi.dev/v1",
+  "calls": 23081,
+  "errors": {
+    "players:network": 22,
+    "players:520": 4,
+    "leaguegroup:network": 8,
+    "players:525": 9
+  },
+  "counts": {
+    "log": 3910,
+    "logFinal": 0,
+    "logRefresh": 2240,
+    "profile": 8394,
+    "clan": 0,
+    "fail": 0,
+    "newPlayers": 0,
+    "newGroups": 0,
+    "newClans": 30,
+    "logMismatch": 0,
+    "queueDropped": 2001647,
+    "armyFound": 6371,
+    "armyNone": 647,
+    "armyFinal": 0,
+    "armyFinalNone": 0,
+    "finalFail": 0,
+    "thFetched": 1476,
+    "gone": 1,
+    "leagueNames": {
+      "Dragon League 28": 2259,
+      "Dragon League 29": 2489,
+      "Titan League 27": 1861,
+      "Electro League 31": 264,
+      "Dragon League 30": 1276,
+      "Titan League 26": 236,
+      "Unranked": 4,
+      "Titan League 25": 4
+    },
+    "seedsOutsideTarget": [],
+    "clanMembersNoLeague": 0,
+    "backlog": {
+      "L2": {
+        "missing": 0,
+        "army": 0,
+        "stale": 62279
+      },
+      "L3": {
+        "missing": 0,
+        "army": 52802,
+        "stale": 286418
+      },
+      "electro-33": {
+        "missing": 147909,
+        "army": 136452,
+        "stale": 129267
+      },
+      "electro-32": {
+        "missing": 159810,
+        "army": 127850,
+        "stale": 102408
+      },
+      "electro-31": {
+        "missing": 203200,
+        "army": 148056,
+        "stale": 105497
+      },
+      "dragon-29": {
+        "missing": 277158,
+        "army": 179431,
+        "stale": 93454
+      },
+      "dragon-30": {
+        "missing": 239169,
+        "army": 164746,
+        "stale": 97696
+      },
+      "dragon-28": {
+        "missing": 284094,
+        "army": 165989,
+        "stale": 61489
+      }
+    },
+    "armySkipped": 1372
+  },
+  "playersByLeague": {
+    "L2": 121055,
+    "L3": 457773,
+    "electro-33": 536657,
+    "L1": 15252,
+    "dragon-28": 828083,
+    "electro-32": 508155,
+    "unranked": 1033220,
+    "titan-27": 266773,
+    "skeleton-3": 14310,
+    "titan-26": 224857,
+    "electro-31": 590887,
+    "barbarian-6": 31154,
+    "p-e-k-k-a-22": 54381,
+    "titan-25": 71643,
+    "golem-20": 114871,
+    "valkyrie-15": 47411,
+    "dragon-30": 644334,
+    "witch-17": 94909,
+    "dragon-29": 733803,
+    "p-e-k-k-a-23": 136692,
+    "p-e-k-k-a-24": 97759,
+    "wizard-11": 65721,
+    "witch-18": 64607,
+    "archer-9": 30948,
+    "golem-21": 88544,
+    "valkyrie-14": 72887,
+    "witch-16": 30454,
+    "wizard-12": 41704,
+    "archer-7": 18494,
+    "skeleton-2": 8199,
+    "golem-19": 44311,
+    "skeleton-1": 5289,
+    "valkyrie-13": 26043,
+    "archer-8": 44251,
+    "barbarian-4": 20350,
+    "barbarian-5": 11169,
+    "wizard-10": 19904
+  },
+  "totals": {
+    "players": 7216854,
+    "clans": 870307,
+    "groups": 34415,
+    "playersWithLogsThisSeason": 2133744
+  },
+  "remaining": {
+    "newLogs": 57985,
+    "finalLogs": 0,
+    "profiles": 51606,
+    "clans": 60000
+  },
+  "memStop": false,
+  "heapLimitMB": 8240,
+  "stoppedBecause": "time budget"
+}

@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "season": 1796619600,
+  "week": "2026-12-07T05:00:00Z",
+  "archivedAt": "2026-12-21T07:39:39.937Z",
+  "reason": "final",
+  "final": true,
+  "promotedToLegend1": {
+    "count": 2724,
+    "groups": 908,
+    "groupsTotal": 908
+  },
+  "removedFromStats": [
+    "players",
+    "names"
+  ],
+  "rawData": "weeks/1796619600 is deleted by the crawl workflows"
+}
