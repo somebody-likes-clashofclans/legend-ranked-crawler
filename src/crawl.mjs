@@ -127,6 +127,7 @@ function logWanted(kind, season, tag) {
   return !!lt && lt < end && lt < nowSec() - REFRESH_HOURS * 3600; // refresh
 }
 // first = the player whose profile just found the group: one call on them registers all 100 members, so it jumps the queue.
+const finalThTop = new Set(); // last week's top TOP_TH_N per town hall by league trophies, ANY league: they get a final log read too
 function enqueueLog(season, group, tag, league, first = false) {
   const k = `${season}|${tag}`;
   if (queuedLog.has(k)) return;
@@ -135,7 +136,7 @@ function enqueueLog(season, group, tag, league, first = false) {
   else if (season === prev() && (FINALIZE || CRAWL_PREVIOUS)) kind = 'final';
   if (!kind || !logWanted(kind, season, tag)) return;
   if (kind === 'final' && finalTop && !finalTop.has(tag)) return; // finalizing: only the top players per league get their own log re-read (groups are swept separately)
-  const q = kind === 'new' ? (first ? qFirst : qNew) : isFinalLeague(league) ? qFinal : qFinalLow;
+  const q = kind === 'new' ? (first ? qFirst : qNew) : isFinalLeague(league) || finalThTop.has(tag) ? qFinal : qFinalLow;
   if (q !== qFirst && q.size >= QUEUE_MAX) { c.queueDropped++; return; } // qFirst is tiny (one entry per group found by a profile) and must never be dropped
   queuedLog.add(k);
   q.push({ kind, season, group, tag, league });
@@ -518,10 +519,17 @@ const topDue = j => { const lt = S.players[j.tag]?.lt?.[j.season]; if (nowSec() 
 // The finished week's top FINAL_TOP_N players per league by offense trophies and by defense trophies. Read from the stored group files of that week:
 // the live player records (p.ot / p.dt) already hold the NEW week once refresh runs started after the rollover.
 function computeFinalTop() {
-  const by = new Map();
+  const by = new Map(), ths = new Map();
+  const trim = arr => { arr.sort((a, b) => b[1] - a[1]); arr.length = Math.min(arr.length, TOP_TH_N); };
   for (const g of Object.values(S.groups)) {
-    if (g.s !== prev() || !FINAL_TOP_LEAGUES.has(g.l)) continue;
+    if (g.s !== prev() || !g.l) continue;
     const gf = readGz(paths.groupFile(g.s, g.g), null); if (!gf) continue;
+    if (TOP_TH_N > 0) for (const [t, r] of Object.entries(gf.p || {})) { // a player with no log has no offense / defense trophies, so he is picked by total
+      const th = r.th || S.players[t]?.th; if (!th || !(r.tr > 0)) continue;
+      let top = ths.get(th); if (!top) ths.set(th, top = []);
+      top.push([t, r.tr]); if (top.length >= TOP_TH_N * 4) trim(top);
+    }
+    if (!FINAL_TOP_LEAGUES.has(g.l)) continue;
     let arr = by.get(g.l); if (!arr) by.set(g.l, arr = []);
     for (const [t, r] of Object.entries(gf.p || {})) { // Legend II / III: every incomplete log gets a final read, not only the top N
       if ((r.aw || 0) + (r.al || 0) + (r.dw || 0) + (r.dl || 0) > (r.o && r.d ? r.o[0] + r.d[0] : 0)) finalTop.add(t);
@@ -533,6 +541,8 @@ function computeFinalTop() {
     for (const f of [1, 2]) { arr.sort((a, b) => b[f] - a[f]); for (let i = 0; i < Math.min(FINAL_TOP_N, arr.length); i++) finalTop.add(arr[i][0]); }
     console.log(`final top ${lg}: ${arr.length} players with a log, ${finalTop.size - before} selected (top ${FINAL_TOP_N} by offense or defense trophies)`);
   }
+  for (const top of ths.values()) { trim(top); for (const [t] of top) { finalTop.add(t); finalThTop.add(t); } }
+  if (finalThTop.size) console.log(`final top per town hall: ${finalThTop.size} players selected (top ${TOP_TH_N} by league trophies, any league)`);
 }
 
 // ---- final group sweep: for last week's groups of the FINAL leagues not read since the week ended, ONE call (stalest member) re-reads all 100 members' final trophies ----
@@ -610,7 +620,7 @@ function buildQueues() {
   for (const g of Object.values(S.groups)) {
     if (g.s !== cur() && g.s !== prev()) continue;
     if (!g.l && !CRAWL_PREVIOUS) continue;
-    if (g.s === prev() && finalTop && !FINAL_TOP_LEAGUES.has(g.l)) continue; // last week's other leagues: group sweep only, no per-player reads
+    if (g.s === prev() && finalTop && !FINAL_TOP_LEAGUES.has(g.l) && !g.m.some(t => finalThTop.has(t))) continue; // last week's other leagues: group sweep only, no per-player reads
     for (const t of g.m) {
       enqueueLog(g.s, g.g, t, g.l);
       if (ARMIES && g.s === prev() && isFinalLeague(g.l) && (!finalTop || finalTop.has(t)) && finalPending() && armySweepOpen() && S.players[t]?.lt?.[g.s] >= g.s + SEASON_SECONDS) qArmy.push({ season: g.s, group: g.g, tag: t, league: g.l });
