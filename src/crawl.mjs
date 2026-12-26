@@ -475,7 +475,14 @@ function computeTopSet() {
   const set = new Map();
   for (const arr of Object.values(by)) for (const f of ['ot', 'dt']) {
     arr.sort((a, b) => b[2][f] - a[2][f]);
-    for (const [t, g] of arr.slice(0, TOP_N)) set.set(t, { kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l });
+    const job = ([t, g]) => set.set(t, { kind: 'refresh', season: g.s, group: g.g, tag: t, league: g.l });
+    for (const x of arr.slice(0, TOP_N)) job(x);
+    // A log that is behind holds too low a total, which would keep its player out of this lane for good. The group reads keep the
+    // total trophies current, so total minus the stored other side is the most this side can be: take those that could make the list.
+    const floor = arr.length >= TOP_N ? arr[TOP_N - 1]?.[2][f] || 0 : 0, other = f === 'ot' ? 'dt' : 'ot';
+    const most = p => (p.tr || 0) - (p[other] || 0);
+    arr.filter(([, g, p]) => p.u?.[0] === g.s && p.u[2] < p.u[1] && most(p) > floor)
+      .sort((a, b) => most(b[2]) - most(a[2])).slice(0, TOP_N).forEach(job);
   }
   if (TOP_TH_N > 0) {
     const ths = new Map();
